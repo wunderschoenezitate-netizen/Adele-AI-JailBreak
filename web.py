@@ -60,7 +60,6 @@ FAQ = [
      "In the Telegram bot, tap 🆘 Support and write your message. Include your order number if you have one. "
      "[TODO: Support-Kontakt]"),
 ]
-FOOTER_LINKS = [("Imprint", "#"), ("Terms", "#"), ("Privacy", "#")]  # [TODO: Links zu den Seiten eintragen]
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 STATIC_TYPES = {"/static/fonts/archivo-latin.woff2": "font/woff2",
@@ -369,7 +368,6 @@ font:500 .92rem/1.5 var(--mono);word-break:break-all;user-select:all;-webkit-use
 def page(title, body, refresh=None, extra_css=""):
     meta = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""
     bot = html.escape(TG_BOT)
-    links = "".join(f'<a href="{html.escape(href)}">{html.escape(label)}</a>' for label, href in FOOTER_LINKS)
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">{meta}
 <meta name="theme-color" content="#08070b">
@@ -382,7 +380,7 @@ def page(title, body, refresh=None, extra_css=""):
 <nav aria-label="Telegram"><a href="https://t.me/{bot}">Telegram bot</a></nav></header>
 <main id="main">{body}</main>
 <footer class="site"><span>Payments are processed in crypto through our own payment server.</span>
-<nav aria-label="Legal">{links}<a href="https://t.me/{bot}">@{bot}</a></nav></footer>
+<nav aria-label="Telegram"><a href="https://t.me/{bot}">@{bot}</a></nav></footer>
 </div></body></html>""".encode("utf-8")
 
 
