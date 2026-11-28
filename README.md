@@ -56,3 +56,7 @@ Copy `deploy/web.env.example` to `/etc/adele/web.env` (mode 600). The bot and Di
 6. For auto-deploy, set the repository variable `DEPLOY_EXTRA_SERVICES` (for example `adele-web adele-discord`).
 
 Tests: `python3 -m unittest discover -s tests`.
+
+### Third-party code
+
+`qrcodegen.py` is the QR Code generator library by Project Nayuki (MIT License, https://www.nayuki.io/page/qr-code-generator-library), vendored unchanged so the website needs no extra installs. The fonts under `static/fonts` are licensed under the SIL Open Font License (license files next to them).

@@ -230,6 +230,46 @@ class ReferralTests(Base):
         self.assertEqual(access.referral_stats(self.db, 1), (2, 2))
 
 
+class QrTests(Base):
+    def setUp(self):
+        super().setUp()
+        import web
+        self.web = web
+
+    def test_uri_includes_amount_only_for_bitcoin_and_litecoin(self):
+        uri, with_amount = self.web.payment_uri("LTC", "ltc1qaddress", "0.05840113")
+        self.assertEqual((uri, with_amount), ("litecoin:ltc1qaddress?amount=0.05840113", True))
+        self.assertEqual(self.web.payment_uri("BTC", "bc1qaddress", "0.00009312")[0], "bitcoin:bc1qaddress?amount=0.00009312")
+        self.assertEqual(self.web.payment_uri("SOL", "SoLaddr", "0.0712"), ("SoLaddr", False))
+        self.assertEqual(self.web.payment_uri("SOLANA-USDT", "SoLaddr", "5.02"), ("SoLaddr", False))
+        self.assertEqual(self.web.payment_uri("ETH-USDT", "0xabc", "5.02"), ("0xabc", False))
+
+    def test_uri_rejects_bad_amounts_and_never_uses_exponent_form(self):
+        for bad in (None, "", "abc", "-1", "0", "NaN", "Infinity"):
+            self.assertEqual(self.web.payment_uri("BTC", "bc1qaddress", bad), ("bc1qaddress", False), bad)
+        self.assertEqual(self.web.payment_uri("BTC", "bc1qaddress", "1E-8")[0], "bitcoin:bc1qaddress?amount=0.00000001")
+
+    def test_qr_svg_is_a_square_with_quiet_zone(self):
+        svg = self.web.qr_svg("litecoin:ltc1qaddress?amount=0.1", "label")
+        self.assertIn('viewBox="0 0 ', svg)
+        side = int(svg.split('viewBox="0 0 ')[1].split(" ")[0])
+        self.assertGreaterEqual(side, 21 + 8)
+        self.assertNotIn("<script", svg)
+
+    def test_pending_order_page_has_qr_and_paid_page_does_not(self):
+        o = access.create_order(self.db, "web", "30", "LTC", invoice=lambda c, i, e: ("ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh", "0.05840113"))
+        page = self.web.order_page(access.order(self.db, o["order_id"])).decode()
+        self.assertIn('class="qr"', page)
+        self.assertIn("The code includes the amount", page)
+        access.apply_callback(self.db, paid(o["order_id"], balance="5"))
+        self.assertNotIn('class="qr"', self.web.order_page(access.order(self.db, o["order_id"])).decode())
+
+    def test_stale_quote_encodes_address_only(self):
+        o = access.create_order(self.db, "web", "30", "BTC", invoice=lambda c, i, e: ("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", "0.0001"), now=1000)
+        page = self.web.order_page(access.order(self.db, o["order_id"])).decode()
+        self.assertIn("holds the address only", page)
+
+
 class WebCallbackTests(unittest.TestCase):
     """Drives the real HTTP handler on a local port."""
 
