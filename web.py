@@ -11,11 +11,12 @@ import threading
 import time
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 
 import access
 import payment_config as cfg
 import shkeeper_api
+from qrcodegen import QrCode
 
 DB = os.environ.get("DATABASE_PATH", "adeleai.sqlite3")
 HOST = os.environ.get("WEB_HOST", "127.0.0.1")
@@ -103,6 +104,37 @@ def per_month(eur, days):
     """Price per month for a plan: 30 days = 1 month, 90 = 3, 365 = 12; other lengths use 30-day months."""
     months = {30: 1, 90: 3, 365: 12}.get(days) or max(1, round(days / 30))
     return (Decimal(eur) / months).quantize(Decimal("0.01"))
+
+
+# BIP 21 payment URI schemes. Only these two carry the amount: their format is a fixed standard. For every other
+# coin the QR code holds the plain address, because token transfers need a contract address and chain details
+# that are not safe to guess.
+BIP21_SCHEME = {"BTC": "bitcoin", "LTC": "litecoin"}
+
+
+def payment_uri(coin, address, amount=None):
+    """Return (text for the QR code, True when it includes the amount)."""
+    scheme = BIP21_SCHEME.get(coin)
+    if scheme and amount:
+        try:
+            value = Decimal(str(amount))
+        except Exception:
+            value = None
+        if value is not None and value.is_finite() and value > 0:
+            return f"{scheme}:{quote(address, safe='')}?amount={format(value, 'f')}", True
+    return address, False
+
+
+def qr_svg(text, label):
+    """Inline SVG of a QR code (medium error correction, 4-module quiet zone, dark modules on white)."""
+    qr = QrCode.encode_text(text, QrCode.Ecc.MEDIUM)
+    border = 4
+    size = qr.get_size() + 2 * border
+    cells = "".join(f"M{x + border} {y + border}h1v1h-1z"
+                    for y in range(qr.get_size()) for x in range(qr.get_size()) if qr.get_module(x, y))
+    return (f'<svg class="qr" viewBox="0 0 {size} {size}" role="img" aria-label="{html.escape(label)}" '
+            f'shape-rendering="crispEdges"><rect width="{size}" height="{size}" fill="#fff"/>'
+            f'<path d="{cells}" fill="#000"/></svg>')
 
 
 def _rosette(cx=100, cy=100):
@@ -296,6 +328,10 @@ footer.site nav{display:flex;flex-wrap:wrap;gap:.5rem 1.25rem}
 .pay dd{margin:.25rem 0 0}
 .amount{font:500 clamp(1.35rem,6vw,2rem)/1.15 var(--mono);color:var(--gold-hi)}
 .amount small{font:600 .95rem/1.2 var(--sans);color:var(--text-2);margin-left:.4rem}
+.pay-grid{display:grid;gap:1.25rem;align-items:start}
+.qr-card{justify-self:start;padding:.75rem;border-radius:12px;background:#fff;max-width:15rem;width:100%}
+.qr{display:block;width:100%;height:auto}
+.qr-note{margin:.6rem 0 0;font-size:.82rem;line-height:1.45;color:var(--text-2);max-width:15rem}
 .addr{display:block;padding:.8rem .9rem;border:1px solid var(--line-2);border-radius:10px;background:#0b0a0e;color:var(--text);
 font:500 .92rem/1.5 var(--mono);word-break:break-all;user-select:all;-webkit-user-select:all}
 .key-big{font-size:clamp(1.45rem,7.2vw,2.4rem)}
@@ -316,6 +352,8 @@ font:500 .92rem/1.5 var(--mono);word-break:break-all;user-select:all;-webkit-use
 .term-price{grid-row:auto;text-align:left;font-size:2rem;margin-top:.35rem}
 .coins{grid-template-columns:repeat(3,1fr)}
 .coin.has-net{grid-column:auto}
+.pay-grid{grid-template-columns:1fr auto;gap:2rem}
+.pay-grid .qr-col{order:2}
 .timeline{grid-template-columns:repeat(3,1fr);gap:1.5rem}
 .timeline li{grid-template-columns:1fr;gap:.9rem;padding:0}
 .timeline li::after{left:3.6rem;right:-1.5rem;top:1.5rem;bottom:auto;width:auto;height:1px;background:linear-gradient(90deg,var(--gold-lo),transparent)}
@@ -481,9 +519,15 @@ def order_page(order):
     if order["status"] == "REVIEW":
         notes += (f'<p class="notice" style="margin-top:1.4rem">Contact support in <a href="https://t.me/{bot}">the Telegram bot</a> '
                   'and include the order number.</p>')
+    stale = now > order["expires"] and order["status"] == "PENDING"
+    uri, with_amount = payment_uri(order["crypto"], order["address"], None if stale else order["amount_crypto"])
+    qr_note = ("Scan with your wallet app. The code includes the amount." if with_amount else
+               "Scan with your wallet app. The code holds the address only: enter the amount shown here yourself.")
+    qr = (f'<div class="qr-col"><div class="qr-card">{qr_svg(uri, "Payment QR code for the address shown")}</div>'
+          f'<p class="qr-note">{qr_note}</p></div>')
     body = (_order_head(order, heading) + notes
-            + f'<dl class="pay"><dt>Send exactly</dt><dd class="amount">{html.escape(order["amount_crypto"])}<small>{coin}</small></dd>'
-            f'<dt>To this address</dt><dd><span class="addr">{html.escape(order["address"])}</span></dd></dl>'
+            + f'<div class="pay-grid"><dl class="pay"><dt>Send exactly</dt><dd class="amount">{html.escape(order["amount_crypto"])}<small>{coin}</small></dd>'
+            f'<dt>To this address</dt><dd><span class="addr">{html.escape(order["address"])}</span></dd></dl>{qr}</div>'
             f'<p class="fine">Send only {coin} on this network. Another coin or network cannot be recovered. '
             'Tap the address once to select it. This page refreshes by itself and shows your key when the payment is confirmed.</p>'
             + _ticket("Your key appears here after payment", _redacted_key(), "Single use. You redeem it in the Telegram bot."))
