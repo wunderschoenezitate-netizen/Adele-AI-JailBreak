@@ -365,6 +365,67 @@ class TrialTests(Base):
         self.assertTrue(access.trial_available(self.db, 6))
 
 
+class LookupTests(Base):
+    def setUp(self):
+        super().setUp()
+        import lookup
+        self.lookup = lookup
+        self.path = os.path.join(self.tmp.name, "t.sqlite3")
+        self.db.execute("CREATE TABLE ltc_orders (order_id TEXT PRIMARY KEY, discord_user INTEGER NOT NULL, days INTEGER NOT NULL, eur TEXT NOT NULL, ltc_amount TEXT NOT NULL, idx INTEGER NOT NULL, address TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, key TEXT)")
+        self.db.execute("INSERT INTO ltc_orders VALUES ('LTC-AB12CD34', 77, 30, '5', '0.05', 0, 'ltc1qoldaddress', 'PAID', 1000, 4600, 'ADL-OLDK-EYAA-BBCC')")
+        self.db.execute("CREATE TABLE crypto_invoices (invoice_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, days INTEGER NOT NULL, amount TEXT NOT NULL, credited INTEGER NOT NULL DEFAULT 0)")
+        self.db.execute("INSERT INTO crypto_invoices VALUES (555, 88, 90, '13', 1)")
+        with self.db:
+            access.record_stars_payment(self.db, 99, {"telegram_payment_charge_id": "CHG-XYZ-1", "invoice_payload": "adeleai-stars-90-v1", "total_amount": 840}, now=2000)
+        self.web_order = self.order(plan="30")
+        access.apply_callback(self.db, paid(self.web_order["order_id"], balance="5"), now=3000)
+        self.key = access.order(self.db, self.web_order["order_id"])["key"]
+        self.db.commit()
+
+    def test_every_route_is_listed_and_keys_are_masked(self):
+        text = "\n".join(self.lookup.recent(self.db))
+        for expected in ("Shkeeper orders", "LTC-AB12CD34", "invoice 555", "840 stars", "CHG-XYZ-1", "keys: 1 issued"):
+            self.assertIn(expected, text)
+        self.assertNotIn(self.key, text)
+        self.assertNotIn("ADL-OLDK-EYAA-BBCC", text)
+        self.assertIn(self.key, "\n".join(self.lookup.recent(self.db, reveal=True)))
+
+    def test_find_by_order_address_user_charge_and_key(self):
+        oid, address = self.web_order["order_id"], self.web_order["address"]
+        self.assertIn(oid, "\n".join(self.lookup.find(self.db, oid[:8])))
+        self.assertIn(oid, "\n".join(self.lookup.find(self.db, address)))
+        self.assertIn("[old LTC]", "\n".join(self.lookup.find(self.db, "77")))
+        self.assertIn("[Crypto Bot]", "\n".join(self.lookup.find(self.db, "88")))
+        self.assertIn("charge=CHG-XYZ-1", "\n".join(self.lookup.find(self.db, "CHG-XYZ")))
+        self.assertIn("[key]", "\n".join(self.lookup.find(self.db, self.key.lower())))
+        self.assertNotIn("[key]", "\n".join(self.lookup.find(self.db, "99")))
+        self.assertIn("Nothing found", self.lookup.find(self.db, "definitely-not-there")[0])
+
+    def test_the_tool_does_not_write(self):
+        self.db.commit()
+        before = self.db.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        import sqlite3
+        ro = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+        with self.assertRaises(sqlite3.OperationalError):
+            ro.execute("INSERT INTO settings VALUES ('x', 'y')")
+        self.lookup.recent(ro)
+        self.lookup.find(ro, "x")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM orders").fetchone()[0], before)
+
+    def test_stars_payment_is_recorded_once_per_charge(self):
+        with self.db:
+            self.assertFalse(access.record_stars_payment(self.db, 99, {"telegram_payment_charge_id": "CHG-XYZ-1", "total_amount": 840}))
+            self.assertFalse(access.record_stars_payment(self.db, 99, {"total_amount": 840}))  # no charge id: nothing to keep
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM stars_payments").fetchone()[0], 1)
+
+    def test_tool_handles_a_server_without_the_old_tables(self):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE orders (order_id TEXT, token TEXT, channel TEXT, tg_user INTEGER, discord_user INTEGER, plan TEXT, days INTEGER, eur TEXT, crypto TEXT, address TEXT, amount_crypto TEXT, status TEXT, created INTEGER, expires INTEGER, paid_at INTEGER, key TEXT, notified INTEGER)")
+        self.assertIn("== Totals ==", "\n".join(self.lookup.recent(db)))
+        self.assertIn("Nothing found", self.lookup.find(db, "abc")[0])
+
+
 class QrTests(Base):
     def setUp(self):
         super().setUp()

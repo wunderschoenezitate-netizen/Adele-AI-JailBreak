@@ -132,6 +132,15 @@ class StarsTests(unittest.TestCase):
         self.pay(8, payload="adeleai-stars-365-v1", amount=3110)
         self.assertEqual(self.expires(8), first + 365 * 86400)
 
+    def test_stars_payments_keep_their_charge_id(self):
+        self.pay(7, int(time.time()) + 30 * 86400, telegram_payment_charge_id="CHG-1", is_first_recurring=True)
+        self.pay(8, payload="adeleai-stars-90-v1", amount=840, telegram_payment_charge_id="CHG-2")
+        self.with_trial(50)
+        self.pay(9, payload="adeleai-stars-trial-v1", amount=50, telegram_payment_charge_id="CHG-3")
+        rows = self.db.execute("SELECT charge_id, user_id, payload, amount FROM stars_payments ORDER BY charge_id").fetchall()
+        self.assertEqual(rows, [("CHG-1", 7, "adeleai-monthly-v1", 320), ("CHG-2", 8, "adeleai-stars-90-v1", 840),
+                                ("CHG-3", 9, "adeleai-stars-trial-v1", 50)])
+
     def test_wrong_amount_for_a_plan_grants_nothing(self):
         self.pay(9, payload="adeleai-stars-365-v1", amount=840)
         self.assertIsNone(self.expires(9))
