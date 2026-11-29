@@ -55,12 +55,12 @@ def available_coins():
     return list(coins)
 
 
-def create_invoice(crypto, external_id, eur):
-    """Return (address, crypto_amount) for a new or updated Shkeeper invoice."""
+def create_invoice(crypto, external_id, eur, fiat=None):
+    """Return (address, crypto_amount) for a new or updated Shkeeper invoice. `fiat` defaults to the shop currency."""
     if crypto not in cfg.COINS or crypto not in cfg.COIN_LABELS:
         raise ShkeeperError(f"coin {crypto} is not enabled")
     result = _request("POST", f"/api/v1/{quote(crypto, safe='-')}/payment_request", {
-        "external_id": external_id, "fiat": cfg.FIAT, "amount": eur, "callback_url": cfg.callback_url()})
+        "external_id": external_id, "fiat": fiat or cfg.FIAT, "amount": eur, "callback_url": cfg.callback_url()})
     address, amount = result.get("wallet"), result.get("amount")
     if not isinstance(address, str) or not 20 <= len(address) <= 128:
         raise ShkeeperError("Shkeeper returned no usable address")

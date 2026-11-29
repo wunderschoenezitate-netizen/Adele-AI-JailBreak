@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote
 
 import access
+import boost
 import payment_config as cfg
 import shkeeper_api
 from qrcodegen import QrCode
@@ -25,6 +26,7 @@ TG_BOT = os.environ.get("TELEGRAM_BOT_USERNAME", "AdlesesAI_bot")
 DISCORD_INVITE = os.environ.get("DISCORD_INVITE_URL", "")
 ORDERS_PER_IP_PER_HOUR = int(os.environ.get("ORDERS_PER_IP_PER_HOUR", "10"))
 MAX_BODY = 256 * 1024
+BOOST_HOST = os.environ.get("BOOST_HOST", "boost.adeleai.org").lower()
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("web")
@@ -398,7 +400,7 @@ font:500 .92rem/1.5 var(--mono);word-break:break-all;user-select:all;-webkit-use
 """
 
 
-def page(title, body, refresh=None, extra_css=""):
+def page(title, body, refresh=None, extra_css="", boost_shop=False):
     meta = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""
     bot = html.escape(TG_BOT)
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -409,10 +411,10 @@ def page(title, body, refresh=None, extra_css=""):
 <title>{html.escape(title)}</title><style>{CSS}{extra_css}</style></head><body>
 <a class="skip" href="#main">Skip to content</a>
 <div class="wrap">
-<header class="site"><a class="brand" href="/"><img src="/static/img/logo-96.webp" alt="" width="40" height="40">AdeleAI&nbsp;<span>Private</span></a>
+<header class="site"><a class="brand" href="/"><img src="/static/img/logo-96.webp" alt="" width="40" height="40">AdeleAI&nbsp;<span>{"Boost" if boost_shop else "Private"}</span></a>
 <nav aria-label="Telegram"><a href="https://t.me/{bot}">Telegram bot</a></nav></header>
 <main id="main">{body}</main>
-<footer class="site"><span>Pay with Telegram Stars, or in crypto through our own payment server.</span>
+<footer class="site"><span>{"Pay in crypto through our own payment server." if boost_shop else "Pay with Telegram Stars, or in crypto through our own payment server."}</span>
 <nav aria-label="Telegram"><a href="https://t.me/{bot}">@{bot}</a></nav></footer>
 </div></body></html>""".encode("utf-8")
 
@@ -626,6 +628,126 @@ def order_page(order):
     return page(title, f'<div class="order">{body}</div>', refresh=20)
 
 
+BOOST_CSS = """
+.boost-form input[type=url],.boost-form input[type=number],.boost-form select{width:100%;box-sizing:border-box;padding:.85rem 1rem;
+border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);color:var(--text);font:inherit;min-height:48px}
+.boost-form label.f{display:block;margin:0 0 1rem}.boost-form label.f>span{display:block;margin:0 0 .4rem;color:var(--text-2)}
+"""
+BOOST_STEPS = [("term", "Choose a service", "Pick what you need, paste the link and set a quantity."),
+               ("wallet", "Pay in crypto", "You get an address and the exact amount to send."),
+               ("send", "We start the order", "It starts as soon as the payment is confirmed. The order page shows the progress.")]
+
+
+def boost_landing(error=""):
+    db = access.connect(DB)
+    try:
+        reason = boost.closed_reason(db)
+        try:
+            services = [] if reason else boost.catalogue(db)
+        except boost.ProviderError:
+            services, reason = [], "The service list is not reachable right now. Please try again shortly."
+    finally:
+        db.close()
+    coins = shkeeper_api.available_coins()
+    err = f'<p class="notice" role="alert">{html.escape(error)}</p>' if error else ""
+    if reason or not services or not coins:
+        msg = reason or ("Payments are paused right now. Please try again shortly." if services else "No services are available yet.")
+        form = f'<p class="notice" role="status">{html.escape(msg)}</p>'
+    else:
+        options = "".join(
+            f'<option value="{s["id"]}">{html.escape(s["label"])} (${s["per_1000"]} per 1000, {s["min"]} to {s["max"]})</option>'
+            for s in services)
+        tiles = "".join(
+            f'<label class="coin"><input type="radio" name="coin" value="{c}"{" checked" if i == 0 else ""}>{coin_badge(c)}'
+            f'<span class="coin-name">{html.escape(COIN_META.get(c, (c, "", cfg.COIN_LABELS.get(c, c), None))[2])}</span></label>'
+            for i, c in enumerate(coins))
+        form = (f'<form class="checkout boost-form" method="post" action="/order">{err}'
+                f'<label class="f"><span>Service</span><select name="service" required>{options}</select></label>'
+                '<label class="f"><span>Link</span><input type="url" name="link" placeholder="https://" maxlength="300" required></label>'
+                '<label class="f"><span>Quantity</span><input type="number" name="quantity" min="1" step="1" inputmode="numeric" required></label>'
+                f'<fieldset><legend>Pay with</legend><div class="coins">{tiles}</div></fieldset>'
+                '<div class="checkout-bar"><p class="summary"><span>You see the total on the next page. Nothing is charged until you send the payment.</span></p>'
+                '<button class="cta" type="submit">Continue to payment</button></div>'
+                '<p class="fine">The profile or post must be public. We cannot change a link after the order has started.</p></form>')
+    steps = "".join(f'<li><span class="step-icon">{icon(ic)}</span><div><span class="step-n">Step {i}</span>'
+                    f'<h3>{html.escape(t)}</h3><p>{html.escape(d)}</p></div></li>' for i, (ic, t, d) in enumerate(BOOST_STEPS, 1))
+    faq = [("Is it safe for my account?", "We never ask for a password. We only need a public link. Platforms can remove or drop "
+            "engagement that they detect as artificial; delivery can differ from the number ordered."),
+           ("What if something is not delivered?", "The order page shows the progress. If an order is cancelled or only partly "
+            "delivered, contact support in the Telegram bot with your order number."),
+           ("Can I get a refund?", "Not after an order has started, because it is placed at our supplier right away. "
+            "If we cannot deliver it, contact support with the order number.")]
+    faq_html = "".join(f'<details><summary>{html.escape(q)}{icon("plus")}</summary><p>{html.escape(a)}</p></details>' for q, a in faq)
+    return page("AdeleAI Boost", f"""
+<section class="hero"><div class="hero-bg" aria-hidden="true"></div><div class="hero-grid"><div>
+<h1>Social media boosts</h1><p class="lede">Followers, likes and views for public profiles and posts. Pay in crypto, no account needed.</p></div></div></section>
+<section class="block" aria-labelledby="buy-h"><h2 id="buy-h">Place an order</h2>{form}</section>
+<section class="block" aria-labelledby="how-h"><h2 id="how-h">How it works</h2><ol class="timeline">{steps}</ol></section>
+<section class="block faq" aria-labelledby="faq-h"><h2 id="faq-h">Questions</h2>{faq_html}
+<p class="fine">Support: <a href="https://t.me/{html.escape(TG_BOT)}">Telegram bot</a>.</p></section>""", extra_css=BOOST_CSS, boost_shop=True)
+
+
+BOOST_STATUS = {
+    "NEW": ("Creating invoice", "stamp-bad", "This order has no payment address"),
+    "FAILED": ("Invoice failed", "stamp-bad", "This order has no payment address"),
+    "PENDING": ("Awaiting payment", "stamp-wait", "Waiting for your payment"),
+    "PARTIAL": ("Partly paid", "stamp-wait", "Part of your payment arrived"),
+    "PAID": ("Paid", "stamp-ok", "Payment received, starting your order"),
+    "SUBMITTING": ("Paid", "stamp-ok", "Payment received, starting your order"),
+    "SUBMITTED": ("Started", "stamp-ok", "Your order is on its way"),
+    "SUBMIT_FAILED": ("Needs a check", "stamp-bad", "We are checking your order"),
+    "CHECK": ("Needs a check", "stamp-bad", "We are checking your order"),
+    "REVIEW": ("Under review", "stamp-bad", "Your payment needs a check"),
+    "CLOSED": ("Handled", "stamp-ok", "This order was handled by support"),
+}
+
+
+def boost_order_page(order):
+    now = int(time.time())
+    label, css, heading = BOOST_STATUS.get(order["status"], (order["status"], "stamp-bad", "Your order"))
+    bot = html.escape(TG_BOT)
+    head = (f'<div class="o-meta"><span class="o-no">Order {html.escape(order["order_id"])}</span>'
+            f'<span class="stamp {css}">{html.escape(label)}</span></div><h1>{html.escape(heading)}</h1>'
+            f'<p class="lede">{html.escape(order["label"])}, {order["quantity"]} for ${html.escape(order["usd"])}</p>')
+    support = (f'<p class="notice" style="margin-top:1.4rem">Contact support in <a href="https://t.me/{bot}">the Telegram bot</a> '
+               'and include the order number.</p>')
+    if order["status"] in ("PAID", "SUBMITTING", "SUBMITTED"):
+        detail = ""
+        if order["status"] == "SUBMITTED":
+            state = order["provider_status"] or "Pending"
+            remains = f", {html.escape(order['remains'])} remaining" if order["remains"] else ""
+            detail = f'<p class="fine" style="font-size:1rem">Status: {html.escape(state)}{remains}. This page refreshes by itself.</p>'
+            if state in ("Canceled", "Cancelled", "Partial"):
+                detail += support
+        body = head + detail
+        return page(f"Order {order['order_id']}", f'<div class="order">{body}</div>', refresh=30, boost_shop=True)
+    if order["status"] in ("SUBMIT_FAILED", "CHECK", "REVIEW"):
+        return page(f"Order {order['order_id']}", f'<div class="order">{head}{support}</div>', refresh=60, boost_shop=True)
+    if order["status"] in ("NEW", "FAILED", "CLOSED") or not order["address"]:
+        note = ('<p class="notice" style="margin-top:1.4rem"><a href="/">Start a new order</a> to get a payment address.</p>'
+                if order["status"] != "CLOSED" else support)
+        return page(f"Order {order['order_id']}", f'<div class="order">{head}{note}</div>', boost_shop=True)
+    coin = html.escape(cfg.COIN_LABELS.get(order["crypto"], order["crypto"]))
+    stale = now > order["expires"] and order["status"] == "PENDING"
+    notes = ""
+    if stale:
+        notes += ('<p class="notice" style="margin-top:1.4rem">This amount was calculated more than an hour ago. If you have not paid yet, '
+                  '<a href="/">start a new order</a>. A payment you already sent is still credited.</p>')
+    if order["status"] == "PARTIAL":
+        notes += '<p class="notice" style="margin-top:1.4rem">Send the missing amount to the same address.</p>'
+    uri, with_amount = payment_uri(order["crypto"], order["address"], None if stale else order["amount_crypto"])
+    qr_note = ("Scan with your wallet app. The code includes the amount." if with_amount else
+               "Scan with your wallet app. The code holds the address only: enter the amount shown here yourself.")
+    qr = (f'<div class="qr-col"><div class="qr-card">{qr_svg(uri, "Payment QR code for the address shown")}</div>'
+          f'<p class="qr-note">{qr_note}</p></div>')
+    body = (head + notes
+            + f'<div class="pay-grid"><dl class="pay"><dt>Send exactly</dt><dd class="amount">{html.escape(order["amount_crypto"])}<small>{coin}</small></dd>'
+            f'<dt>To this address</dt><dd><span class="addr">{html.escape(order["address"])}</span></dd></dl>{qr}</div>'
+            f'<p class="fine">Send only {coin} on this network. Another coin or network cannot be recovered. '
+            'This page refreshes by itself and starts your order when the payment is confirmed.</p>')
+    return page(f"Order {order['order_id']}", f'<div class="order">{body}</div>', refresh=20, boost_shop=True)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "AdeleAI"
     sys_version = ""
@@ -659,13 +781,16 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return self.rfile.read(length)
 
+    def is_boost(self):
+        return self.headers.get("Host", "").split(":")[0].lower() == BOOST_HOST
+
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/":
-            self.send_body(200, landing())
+            self.send_body(200, boost_landing() if self.is_boost() else landing())
         elif path in STATIC_TYPES:
             try:
                 with open(os.path.join(STATIC_DIR, path[len("/static/"):]), "rb") as f:
@@ -676,6 +801,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, data, STATIC_TYPES[path], {"Cache-Control": "public, max-age=604800"})
         elif path == "/healthz":
             self.send_body(200, b"ok", "text/plain")
+        elif path.startswith("/o/") and self.is_boost():
+            db = access.connect(DB)
+            try:
+                found = boost.order_by_token(db, path[len("/o/"):])
+            finally:
+                db.close()
+            if found is None:
+                self.send_body(404, page("Not found", "<h1>Order not found</h1>", boost_shop=True))
+            else:
+                self.send_body(200, boost_order_page(found), extra={"Cache-Control": "no-store"})
         elif path.startswith("/order/"):
             db = access.connect(DB)
             try:
@@ -698,7 +833,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == cfg.CALLBACK_PATH:
             self.shkeeper_callback(body)
         elif path == "/order":
-            self.new_order(body)
+            self.new_boost_order(body) if self.is_boost() else self.new_order(body)
         else:
             self.send_body(404, b"not found", "text/plain")
 
@@ -726,6 +861,34 @@ class Handler(BaseHTTPRequestHandler):
             db.close()
         self.send_body(303, b"", "text/plain", {"Location": f"/order/{order['token']}"})
 
+    def new_boost_order(self, body):
+        form = parse_qs(body.decode("utf-8", "replace"), max_num_fields=10)
+        field = lambda name: form.get(name, [""])[0]
+        try:
+            service, quantity = int(field("service")), int(field("quantity"))
+        except ValueError:
+            self.send_body(400, boost_landing("Please choose a service and enter a quantity."))
+            return
+        if field("coin") not in shkeeper_api.available_coins():
+            self.send_body(400, boost_landing("Please choose an available coin."))
+            return
+        if not allow_order(self.client_ip()):
+            self.send_body(429, boost_landing("Too many orders from your connection. Please try again later."))
+            return
+        db = access.connect(DB)
+        try:
+            created = boost.create_order(db, service, field("link"), quantity, field("coin"))
+        except ValueError as exc:
+            self.send_body(400, boost_landing(str(exc)))
+            return
+        except Exception:
+            log.exception("Boost order creation failed")
+            self.send_body(502, boost_landing("The payment service is not reachable right now. Please try again shortly."))
+            return
+        finally:
+            db.close()
+        self.send_body(303, b"", "text/plain", {"Location": f"/o/{created['token']}"})
+
     def shkeeper_callback(self, body):
         if not shkeeper_api.verify_any(cfg.SHKEEPER_API_KEYS, body, self.headers.get("X-Shkeeper-Timestamp", ""),
                                              self.headers.get("X-Shkeeper-Signature", "")):
@@ -741,7 +904,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         db = access.connect(DB)
         try:
-            outcome = access.apply_callback(db, payload)
+            if isinstance(payload, dict) and str(payload.get("external_id", "")).startswith("BO-"):
+                outcome = boost.apply_callback(db, payload)
+            else:
+                outcome = access.apply_callback(db, payload)
         except Exception:
             log.exception("Callback processing failed; Shkeeper will retry")
             self.send_body(500, b"retry", "text/plain")
@@ -762,6 +928,7 @@ def main():
     db.close()
     if not cfg.shkeeper_enabled():
         log.warning("SHKEEPER_URL or SHKEEPER_API_KEY is not set: checkout is disabled, callbacks will be rejected")
+    boost.start_worker(DB)
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
     log.info("listening on %s:%s", HOST, PORT)

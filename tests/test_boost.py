@@ -1,0 +1,250 @@
+import os
+import sys
+import tempfile
+import unittest
+from decimal import Decimal
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("BOT_TOKEN", "test-token")
+os.environ.setdefault("PRIVATE_CHANNEL_ID", "-100123")
+
+import access  # noqa: E402
+import boost  # noqa: E402
+import bot  # noqa: E402
+import lookup  # noqa: E402
+import payment_config as cfg  # noqa: E402
+
+SERVICES = [{"service": 1, "name": "Followers", "type": "Default", "category": "TikTok", "rate": "0.90", "min": "50", "max": "10000", "refill": True, "cancel": True},
+            {"service": 2, "name": "Views", "type": "Default", "category": "TikTok", "rate": "0.10", "min": "100", "max": "100000", "refill": False, "cancel": False}]
+
+
+class FakeProvider:
+    def __init__(self):
+        self.calls, self.balance, self.add_result, self.status = [], "100", {"order": 777}, {}
+
+    def __call__(self, action, **params):
+        self.calls.append((action, params))
+        if action == "services":
+            return SERVICES
+        if action == "balance":
+            return {"balance": self.balance, "currency": "USD"}
+        if action == "add":
+            if isinstance(self.add_result, Exception):
+                raise self.add_result
+            return self.add_result
+        if action == "status":
+            return self.status
+        raise AssertionError(action)
+
+
+class BoostCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = access.connect(os.path.join(self.tmp.name, "t.sqlite3"))
+        access.init_db(self.db)
+        self.provider = FakeProvider()
+        patches = [mock.patch.object(boost, "_call", self.provider), mock.patch.object(boost, "API_KEY", "k"),
+                   mock.patch.object(cfg, "SHKEEPER_URL", "http://s"), mock.patch.object(cfg, "SHKEEPER_API_KEY", "x"),
+                   mock.patch.object(boost, "provider_services", wraps=boost.provider_services)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        boost._cache.update(at=0.0, services={})
+        self.invoices = []
+        def invoice(crypto, order_id, amount, fiat):
+            self.invoices.append((crypto, order_id, amount, fiat))
+            return "bc1q" + "a" * 30, "0.0001"
+        self.invoice = invoice
+        self.coin = cfg.COINS[0]
+
+    def open_shop(self, markup="50"):
+        boost.add_service(self.db, 1, "TikTok followers")
+        boost.set_markup(self.db, markup)
+
+    def order(self, quantity=1000):
+        return boost.create_order(self.db, 1, "https://www.tiktok.com/@someone", quantity, self.coin, invoice=self.invoice)
+
+    def pay(self, order, **extra):
+        payload = {"external_id": order["order_id"], "status": "PAID", "paid": True, "fiat": "USD", "balance_fiat": order["usd"]}
+        payload.update(extra)
+        return boost.apply_callback(self.db, payload)
+
+
+class ShopTests(BoostCase):
+    def test_closed_until_markup_and_services_exist(self):
+        self.assertIn("not open", boost.closed_reason(self.db))
+        boost.set_markup(self.db, "40")
+        self.assertIn("No services", boost.closed_reason(self.db))
+        boost.add_service(self.db, 1)
+        self.assertIsNone(boost.closed_reason(self.db))
+        with self.assertRaises(ValueError):
+            boost.add_service(self.db, 99)
+
+    def test_price_is_provider_rate_plus_markup_rounded_up(self):
+        self.open_shop("50")
+        order = self.order(1000)
+        self.assertEqual(order["usd"], "1.35")  # 0.90 per 1000 + 50 %
+        self.assertEqual(self.invoices[0][2:], ("1.35", "USD"))
+        self.assertEqual(boost.catalogue(self.db)[0]["per_1000"], Decimal("1.35"))
+        self.assertEqual(boost.sell_price("0.90", 50, "50"), boost.MIN_USD)  # tiny orders are lifted to the minimum
+
+    def test_rejects_bad_input_and_low_provider_balance(self):
+        self.open_shop()
+        for args in ((2, "https://x.example/a", 1000), (1, "https://x.example/a", 49), (1, "https://x.example/a", 10001),
+                     (1, "not a link", 1000), (1, "javascript:alert(1)", 1000), (1, "https://x.example/ a", 1000)):
+            with self.assertRaises(ValueError, msg=args):
+                boost.create_order(self.db, *args, self.coin, invoice=self.invoice)
+        self.provider.balance = "0.50"
+        with self.assertRaises(ValueError):
+            self.order(1000)
+        self.assertEqual(self.invoices, [])
+
+    def test_failed_invoice_marks_the_order_failed(self):
+        self.open_shop()
+        def broken(*a):
+            raise RuntimeError("shkeeper down")
+        with self.assertRaises(RuntimeError):
+            boost.create_order(self.db, 1, "https://x.example/a", 1000, self.coin, invoice=broken)
+        self.assertEqual(self.db.execute("SELECT status FROM boost_orders").fetchone()[0], "FAILED")
+
+
+class PaymentTests(BoostCase):
+    def test_paid_order_is_placed_once(self):
+        self.open_shop()
+        order = self.order()
+        self.assertEqual(self.pay(order), "paid")
+        self.assertEqual(self.pay(order), "duplicate: already paid")
+        boost.submit_pending(self.db)
+        boost.submit_pending(self.db)
+        adds = [c for c in self.provider.calls if c[0] == "add"]
+        self.assertEqual(len(adds), 1)
+        self.assertEqual(adds[0][1], {"service": 1, "link": "https://www.tiktok.com/@someone", "quantity": 1000})
+        row = boost.order(self.db, order["order_id"])
+        self.assertEqual((row["status"], row["provider_order"]), ("SUBMITTED", 777))
+
+    def test_partial_wrong_currency_and_low_balance_never_order(self):
+        self.open_shop()
+        order = self.order()
+        self.assertTrue(self.pay(order, status="PARTIAL", paid=False, balance_fiat="0.5").startswith("partial"))
+        self.assertEqual(boost.order(self.db, order["order_id"])["status"], "PARTIAL")
+        self.assertIn("review", self.pay(order, fiat="EUR"))
+        boost.submit_pending(self.db)
+        self.assertEqual([c for c in self.provider.calls if c[0] == "add"], [])
+        self.assertEqual(self.pay(order), "paid")  # the rest arrives later
+
+    def test_provider_failures_go_to_the_admin_not_into_a_retry_loop(self):
+        self.open_shop()
+        refused, unclear = self.order(), self.order()
+        self.pay(refused)
+        self.provider.add_result = boost.ProviderError("Not enough funds")
+        boost.submit_pending(self.db)
+        self.assertEqual(boost.order(self.db, refused["order_id"])["status"], "SUBMIT_FAILED")
+        self.pay(unclear)
+        self.provider.add_result = boost.ProviderUnreachable("timeout")
+        boost.submit_pending(self.db)
+        self.assertEqual(boost.order(self.db, unclear["order_id"])["status"], "CHECK")
+        calls = len([c for c in self.provider.calls if c[0] == "add"])
+        boost.submit_pending(self.db)
+        self.assertEqual(len([c for c in self.provider.calls if c[0] == "add"]), calls)  # nothing is retried by itself
+        alerts = boost.admin_alerts(self.db)
+        self.assertEqual({a[0] for a in alerts}, {refused["order_id"], unclear["order_id"]})
+        for oid, key, _ in alerts:
+            boost.mark_alerted(self.db, oid, key)
+        self.assertEqual(boost.admin_alerts(self.db), [])
+        self.provider.add_result = {"order": 5}
+        self.assertTrue(boost.retry(self.db, refused["order_id"]))
+        boost.submit_pending(self.db)
+        self.assertEqual(boost.order(self.db, refused["order_id"])["status"], "SUBMITTED")
+        self.assertFalse(boost.retry(self.db, refused["order_id"]))
+
+    def test_status_refresh_and_admin_alerts(self):
+        self.open_shop()
+        order = self.order()
+        self.pay(order)
+        boost.submit_pending(self.db, now=1000)
+        self.assertEqual([a[1] for a in boost.admin_alerts(self.db)], ["sold"])
+        boost.mark_alerted(self.db, order["order_id"], "sold")
+        self.provider.status = {"777": {"status": "In progress", "remains": "40", "charge": "1"}}
+        boost.refresh_open(self.db, now=2000)
+        row = boost.order(self.db, order["order_id"])
+        self.assertEqual((row["provider_status"], row["remains"]), ("In progress", "40"))
+        self.provider.status = {"777": {"status": "Canceled", "remains": "1000"}}
+        boost.refresh_open(self.db, now=3000)
+        alerts = boost.admin_alerts(self.db)
+        self.assertEqual(alerts[0][1], "Canceled")
+        self.assertIn("refund by hand", alerts[0][2])
+        boost.mark_alerted(self.db, order["order_id"], "Canceled")
+        before = len(self.provider.calls)
+        boost.refresh_open(self.db, now=9000)
+        self.assertEqual(len(self.provider.calls), before)  # finished orders are not polled again
+
+    def test_foreign_ids_are_ignored(self):
+        self.assertTrue(boost.apply_callback(self.db, {"external_id": "AD-0123456789ABCDEF"}).startswith("ignored"))
+        self.assertTrue(boost.apply_callback(self.db, {"external_id": "BO-0123456789ABCDEF", "status": "PAID"}).startswith("ignored"))
+
+
+class AdminAndPageTests(BoostCase):
+    def setUp(self):
+        super().setUp()
+        self.sent = []
+        for p in (mock.patch.object(bot, "send", lambda chat, text, markup=None: self.sent.append((chat, text))),):
+            p.start()
+            self.addCleanup(p.stop)
+        for ddl in ("support_pending (user_id INTEGER PRIMARY KEY)", "admin_post_mode (user_id INTEGER PRIMARY KEY)",
+                    "support_messages (message_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL)"):
+            self.db.execute("CREATE TABLE IF NOT EXISTS " + ddl)
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+        self.db.commit()
+
+    def say(self, text, user=999):
+        bot.handle({"message": {"chat": {"type": "private"}, "from": {"id": user}, "message_id": 1, "text": text}}, self.db)
+        return self.sent[-1][1]
+
+    def test_admin_curates_the_list_and_sets_the_markup(self):
+        self.assertIn("1: Followers", self.say("/boost services tiktok"))
+        self.assertIn("No service matches", self.say("/boost services nothing-like-this"))
+        self.assertIn("Set /boost markup", self.say("/boost add 1 TikTok followers"))
+        self.assertIn("Markup set to 25", self.say("/boost markup 25"))
+        self.assertIn("Shop is open", self.say("/boost"))
+        self.assertIn("$1.13 per 1000", self.say("/boost"))
+        self.assertIn("Not done", self.say("/boost markup -5"))
+        self.assertIn("Removed", self.say("/boost remove 1"))
+        before = len(self.sent)
+        bot.handle({"message": {"chat": {"type": "private"}, "from": {"id": 5}, "message_id": 1, "text": "/boost markup 1"}}, self.db)
+        self.assertEqual(boost.get_markup(self.db), Decimal("25"))  # a stranger changes nothing
+
+    def test_background_task_tells_the_admin_once(self):
+        self.open_shop()
+        order = self.order()
+        self.pay(order)
+        boost.submit_pending(self.db)
+        bot.notify_boost(self.db)
+        bot.notify_boost(self.db)
+        self.assertEqual([c for c, _ in self.sent], [999])
+        self.assertIn("Boost sale", self.sent[0][1])
+
+    def test_lookup_finds_boost_orders(self):
+        self.open_shop()
+        order = self.order()
+        self.assertIn(order["order_id"], "\n".join(lookup.recent(self.db)))
+        self.assertIn("[boost]", "\n".join(lookup.find(self.db, order["order_id"][:8])))
+        self.assertIn("[boost]", "\n".join(lookup.find(self.db, "tiktok.com")))
+
+    def test_pages(self):
+        import web
+        self.open_shop()
+        with mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]), mock.patch.object(web, "DB", os.path.join(self.tmp.name, "t.sqlite3")):
+            html_page = web.boost_landing().decode()
+            self.assertIn("TikTok followers", html_page)
+            self.assertIn('action="/order"', html_page)
+            order = self.order()
+            self.assertIn(order["address"], web.boost_order_page(boost.order(self.db, order["order_id"])).decode())
+            self.pay(order)
+            self.assertIn("starting your order", web.boost_order_page(boost.order(self.db, order["order_id"])).decode())
+            boost.submit_pending(self.db)
+            self.assertIn("Status: Pending", web.boost_order_page(boost.order(self.db, order["order_id"])).decode())
+
+
+if __name__ == "__main__":
+    unittest.main()

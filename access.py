@@ -60,6 +60,8 @@ def init_db(db):
         model TEXT PRIMARY KEY, status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', tested_at INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS samples (
         id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL)""")
+    import boost
+    boost.init_db(db)
     db.commit()
 
 
