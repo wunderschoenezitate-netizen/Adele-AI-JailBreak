@@ -165,56 +165,32 @@ class ReferralTests(Base):
         with self.db:
             return access.referral_qualify(self.db, uid, now or self.NOW)
 
-    def expires(self, user):
-        row = self.db.execute("SELECT expires FROM subscriptions WHERE user_id=?", (user,)).fetchone()
-        return row[0] if row else None
+    def test_a_member_is_counted_once(self):
+        self.refer(1, 100)
+        self.assertTrue(self.qualify(100))
+        self.assertFalse(self.qualify(100))
+        self.assertEqual(access.referral_stats(self.db, 1), (1, 1))
 
-    def test_ten_subscribed_referrals_give_one_week(self):
-        self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (1, NULL)")
-        for uid in range(100, 109):
+    def test_started_and_subscribed_are_counted_separately(self):
+        for uid in range(100, 105):
             self.refer(1, uid)
-            self.assertEqual(self.qualify(uid), 0)
-        self.assertIsNone(self.expires(1))
-        self.refer(1, 109)
-        self.assertEqual(self.qualify(109), 1)
-        self.assertEqual(self.expires(1), self.NOW + 7 * 86400)
-        self.assertEqual(access.referral_stats(self.db, 1), (10, 10))
-        self.assertEqual(access.pending_referral_rewards(self.db), [(1, 1, 7)])
-        access.mark_referral_notified(self.db, 1, 1)
-        self.assertEqual(access.pending_referral_rewards(self.db), [])
+        for uid in (100, 101):
+            self.qualify(uid)
+        self.assertEqual(access.referral_stats(self.db, 1), (5, 2))
 
-    def test_member_counts_once_and_one_step_per_ten(self):
-        rewards = lambda: self.db.execute("SELECT COUNT(*) FROM referral_rewards").fetchone()[0]
-        for uid in range(100, 120):
+    def test_no_free_days_for_the_referrer(self):
+        for uid in range(100, 130):
             self.refer(1, uid)
             self.qualify(uid)
-            self.assertEqual(self.qualify(uid), 0)  # repeated call: no double count
-        self.assertEqual(access.referral_stats(self.db, 1), (20, 20))
-        self.assertEqual(rewards(), 2)
-        self.assertEqual(self.expires(1), self.NOW + 14 * 86400)
-        for uid in range(120, 129):
-            self.refer(1, uid)
-            self.qualify(uid)
-        self.assertEqual(rewards(), 2)  # 29 members: still two steps
-        self.refer(1, 129)
-        self.assertEqual(self.qualify(129), 1)
-        self.assertEqual(rewards(), 3)
-        self.assertEqual(self.expires(1), self.NOW + 21 * 86400)
-
-    def test_reward_extends_existing_subscription(self):
-        with self.db:
-            access.extend_subscription(self.db, 1, 30, self.NOW)
-        for uid in range(100, 110):
-            self.refer(1, uid)
-            self.qualify(uid)
-        self.assertEqual(self.expires(1), self.NOW + 37 * 86400)
+        self.assertEqual(access.referral_stats(self.db, 1), (30, 30))
+        self.assertIsNone(self.db.execute("SELECT expires FROM subscriptions WHERE user_id=1").fetchone())
 
     def test_no_referrer_self_referral_and_unknown_user_do_nothing(self):
         self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (5, NULL)")
         self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (6, 6)")
-        self.assertEqual(self.qualify(5), 0)
-        self.assertEqual(self.qualify(6), 0)
-        self.assertEqual(self.qualify(999), 0)
+        self.assertFalse(self.qualify(5))
+        self.assertFalse(self.qualify(6))
+        self.assertFalse(self.qualify(999))
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM referral_qualified").fetchone()[0], 0)
 
     def test_redeeming_a_key_and_paying_in_telegram_both_count(self):
