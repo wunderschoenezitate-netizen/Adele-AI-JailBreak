@@ -89,3 +89,7 @@ The landing page shows a "What's working right now" table and up to three sample
 - `/sample add <title> | <text>`, `/sample` (list) and `/sample remove <id>` manage the sample outputs (the newest three are shown).
 
 The checkout offers Telegram Stars first and preselected, with crypto as the alternative. Choosing Stars on the website opens the bot with `?start=stars_<plan>`, and the bot sends the invoice. A one-time trial paid in Stars (once per Telegram user) is on by default at 50 Stars for 3 days; set `PRICE_STARS_TRIAL` and `TRIAL_DAYS` in the bot's environment file to change it, or `PRICE_STARS_TRIAL=0` to switch it off. The page's Content-Security-Policy allows form submissions to `https://t.me`, which the Stars redirect needs. The website and the bot read the same price variables, so set them in the shared file.
+
+### Finding an order
+
+`python3 lookup.py recent` lists the newest entries of every payment route (Shkeeper orders for website, Telegram and Discord; the old Discord Litecoin route; Crypto Bot invoices; Telegram Stars payments) plus totals. `python3 lookup.py find <text>` searches by order id or a part of it, crypto address, Telegram or Discord id, access key or Stars charge id. `python3 lookup.py check <order id>` asks Shkeeper about a Shkeeper order and shows whether a payment arrived that was not credited. Access keys are masked unless you add `--keys`. The tool only reads the database. Stars payments are recorded from the moment this feature is deployed, with the Telegram charge id that a refund needs.

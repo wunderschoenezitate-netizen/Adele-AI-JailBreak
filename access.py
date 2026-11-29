@@ -52,6 +52,10 @@ def init_db(db):
     db.execute("CREATE INDEX IF NOT EXISTS commissions_referrer ON commissions (referrer_id)")
     db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS trials (user_id INTEGER PRIMARY KEY, at INTEGER NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS stars_payments (
+        charge_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, payload TEXT NOT NULL, amount INTEGER NOT NULL,
+        recurring INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS stars_payments_user ON stars_payments (user_id)")
     db.execute("""CREATE TABLE IF NOT EXISTS working_status (
         model TEXT PRIMARY KEY, status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', tested_at INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS samples (
@@ -435,3 +439,15 @@ def remove_sample(db, sample_id):
 
 def sample_rows(db, limit=3):
     return db.execute("SELECT id, title, body, created FROM samples ORDER BY created DESC, id DESC LIMIT ?", (limit,)).fetchall()
+
+
+def record_stars_payment(db, user, payment, now=None):
+    """Keep the Telegram payment id of a Stars payment: support lookups and refunds (refundStarPayment) need it."""
+    now = int(time.time()) if now is None else now
+    charge = str(payment.get("telegram_payment_charge_id") or "")
+    if not charge:
+        return False
+    cur = db.execute("INSERT OR IGNORE INTO stars_payments (charge_id, user_id, payload, amount, recurring, at) VALUES (?, ?, ?, ?, ?, ?)",
+                     (charge, user, str(payment.get("invoice_payload")), int(payment.get("total_amount") or 0),
+                      1 if payment.get("is_recurring") else 0, now))
+    return cur.rowcount == 1

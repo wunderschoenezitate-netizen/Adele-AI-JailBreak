@@ -572,6 +572,8 @@ def handle(update, db):
                 logging.error("Unexpected trial payment from %s", user)
                 return
             access.grant_trial(db, user)
+            with db:
+                access.record_stars_payment(db, user, payment)
             invite(user)
             return
         plan = STARS_BY_PAYLOAD.get(payment.get("invoice_payload"))
@@ -585,6 +587,7 @@ def handle(update, db):
             else:
                 access.extend_subscription(db, user, PLANS[plan][1])
             access.referral_qualify(db, user)
+            access.record_stars_payment(db, user, payment)
         invite(user)
     elif message.get("text", "").split(" ")[0].split("@")[0] == "/start":
         parts = message.get("text", "").split(maxsplit=1)
