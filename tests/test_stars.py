@@ -140,6 +140,25 @@ class StarsTests(unittest.TestCase):
         self.pay(7, int(time.time()) + 86400, payload="other")
         self.assertIsNone(self.expires(7))
 
+    def test_stars_purchase_earns_no_cash_commission(self):
+        self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (7, 1)")
+        self.db.commit()
+        self.pay(7, int(time.time()) + 30 * 86400)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM commissions").fetchone()[0], 0)
+
+    def test_admin_commission_commands(self):
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+        self.db.execute("INSERT INTO commissions (referrer_id, buyer_id, source, cents, created, available_at) VALUES (1, 7, 's', 390, 1, 2)")
+        self.db.commit()
+        def say(text):
+            bot.handle({"message": {"chat": {"type": "private"}, "from": {"id": 999}, "message_id": 1, "text": text}}, self.db)
+            return self.sent[-1][1]
+        self.assertIn("1: €3.90", say("/commissions"))
+        self.assertIn("Usage", say("/payout"))
+        self.assertIn("Marked €3.90 as paid for 1", say("/payout 1"))
+        self.assertIn("No commissions are payable", say("/commissions"))
+        self.assertIn("Nothing is payable", say("/payout 1"))
+
     def test_stars_purchase_counts_for_the_referrer_reward(self):
         self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (7, 1)")
         self.db.commit()

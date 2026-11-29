@@ -230,6 +230,92 @@ class ReferralTests(Base):
         self.assertEqual(access.referral_stats(self.db, 1), (2, 2))
 
 
+class AffiliateTests(Base):
+    NOW = 1_800_000_000
+
+    def setUp(self):
+        super().setUp()
+        self._cfg = (cfg.AFFILIATE_PERCENT, cfg.AFFILIATE_FIRST_ONLY, cfg.AFFILIATE_HOLD_DAYS)
+        from decimal import Decimal
+        cfg.AFFILIATE_PERCENT, cfg.AFFILIATE_FIRST_ONLY, cfg.AFFILIATE_HOLD_DAYS = Decimal(30), True, 7
+        self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (50, 1)")
+        self.db.commit()
+
+    def tearDown(self):
+        cfg.AFFILIATE_PERCENT, cfg.AFFILIATE_FIRST_ONLY, cfg.AFFILIATE_HOLD_DAYS = self._cfg
+        super().tearDown()
+
+    def accrue(self, buyer, source, eur, now=None):
+        with self.db:
+            return access.accrue_commission(self.db, buyer, source, eur, now or self.NOW)
+
+    def test_commission_is_thirty_percent_in_exact_cents(self):
+        self.assertEqual(self.accrue(50, "a", "5"), 150)
+        for uid, eur, cents in ((51, "13", 390), (52, "48", 1440), (53, "4.99", 150)):
+            self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (?, 1)", (uid,))
+            self.assertEqual(self.accrue(uid, f"s{uid}", eur), cents)
+        self.assertEqual(access.money(1440), "€14.40")
+        self.assertEqual(access.money(5), "€0.05")
+
+    def test_only_the_first_purchase_earns_unless_configured_otherwise(self):
+        self.assertEqual(self.accrue(50, "a", "5"), 150)
+        self.assertEqual(self.accrue(50, "b", "13"), 0)
+        cfg.AFFILIATE_FIRST_ONLY = False
+        self.assertEqual(self.accrue(50, "b", "13"), 390)
+
+    def test_same_purchase_is_booked_once(self):
+        cfg.AFFILIATE_FIRST_ONLY = False
+        self.assertEqual(self.accrue(50, "a", "5"), 150)
+        self.assertEqual(self.accrue(50, "a", "5"), 0)
+        self.assertEqual(access.commission_stats(self.db, 1, self.NOW)["earned"], 150)
+
+    def test_nothing_without_referrer_self_referral_bad_price_or_zero_percent(self):
+        self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (60, NULL)")
+        self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (61, 61)")
+        self.assertEqual(self.accrue(60, "x", "5"), 0)
+        self.assertEqual(self.accrue(61, "y", "5"), 0)
+        self.assertEqual(self.accrue(999, "z", "5"), 0)
+        for bad in (None, "", "abc", "0", "-5", "NaN"):
+            self.assertEqual(self.accrue(50, "bad" + str(bad), bad), 0, bad)
+        from decimal import Decimal
+        cfg.AFFILIATE_PERCENT = Decimal(0)
+        self.assertEqual(self.accrue(50, "off", "5"), 0)
+
+    def test_hold_period_then_payable_then_paid_once(self):
+        self.accrue(50, "a", "5")
+        day = 86400
+        self.assertEqual(access.commission_stats(self.db, 1, self.NOW + 6 * day), {"earned": 150, "paid": 0, "payable": 0, "pending": 150})
+        self.assertEqual(access.commission_balances(self.db, self.NOW + 6 * day), [])
+        late = self.NOW + 7 * day
+        self.assertEqual(access.commission_stats(self.db, 1, late), {"earned": 150, "paid": 0, "payable": 150, "pending": 0})
+        self.assertEqual(access.commission_balances(self.db, late), [(1, 150)])
+        self.assertEqual(access.pay_out(self.db, 1, late), 150)
+        self.assertEqual(access.pay_out(self.db, 1, late + 5), 0)
+        self.assertEqual(access.commission_stats(self.db, 1, late + 5), {"earned": 150, "paid": 150, "payable": 0, "pending": 0})
+
+    def test_telegram_order_pays_commission_on_the_callback(self):
+        o = access.create_order(self.db, "telegram", "90", "BTC", tg_user=50, invoice=fake_invoice, now=self.NOW)
+        access.apply_callback(self.db, paid(o["order_id"], balance="13"), now=self.NOW)
+        access.apply_callback(self.db, paid(o["order_id"], balance="13"), now=self.NOW + 30)
+        self.assertEqual(access.commission_stats(self.db, 1, self.NOW)["earned"], 390)
+
+    def test_web_or_discord_key_pays_when_redeemed_by_the_referred_user(self):
+        o = self.order(plan="30")
+        access.apply_callback(self.db, paid(o["order_id"], balance="5"), now=self.NOW)
+        self.assertEqual(access.commission_stats(self.db, 1, self.NOW)["earned"], 0)  # paid, not redeemed yet
+        self.assertIsNone(access.redeem_key(self.db, 50, access.order(self.db, o["order_id"])["key"], now=self.NOW))
+        self.assertEqual(access.commission_stats(self.db, 1, self.NOW)["earned"], 150)
+
+    def test_keys_made_by_hand_or_with_other_lengths_earn_nothing(self):
+        self.db.execute("INSERT INTO keys (key, days) VALUES ('ADL-AAAA-BBBB-CCCC', 30)")
+        self.db.execute("INSERT INTO keys (key, days, order_id) VALUES ('ADL-DDDD-EEEE-FFFF', 7, 'X')")
+        self.db.commit()
+        self.assertIsNone(access.redeem_key(self.db, 50, "ADL-AAAA-BBBB-CCCC"))
+        self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (51, 1)")
+        self.assertIsNone(access.redeem_key(self.db, 51, "ADL-DDDD-EEEE-FFFF"))
+        self.assertEqual(access.commission_stats(self.db, 1)["earned"], 0)
+
+
 class QrTests(Base):
     def setUp(self):
         super().setUp()

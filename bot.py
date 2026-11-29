@@ -194,11 +194,20 @@ def action(name, user, db):
         started, subscribed = access.referral_stats(db, user)
         step = payment_config.REFERRAL_INVITES
         username = api("getMe")["username"]
-        send(user, f"Your referral link:\nhttps://t.me/{username}?start=ref_{user}\n\n"
-                   f"People who started the bot through your link: {started}\n"
-                   f"Members who subscribed through your link: {subscribed}\n\n"
-                   f"Every {step} subscribed members give you {payment_config.REFERRAL_REWARD_DAYS} days of free access. "
-                   f"Progress: {subscribed % step}/{step}")
+        text = (f"Your referral link:\nhttps://t.me/{username}?start=ref_{user}\n\n"
+                f"People who started the bot through your link: {started}\n"
+                f"Members who subscribed through your link: {subscribed}\n\n"
+                f"Every {step} subscribed members give you {payment_config.REFERRAL_REWARD_DAYS} days of free access. "
+                f"Progress: {subscribed % step}/{step}")
+        if payment_config.AFFILIATE_PERCENT > 0:
+            c = access.commission_stats(db, user)
+            scope = "their first crypto purchase" if payment_config.AFFILIATE_FIRST_ONLY else "each crypto purchase"
+            text += (f"\n\n💶 Commission: {payment_config.AFFILIATE_PERCENT.normalize():f}% of the price of {scope}. "
+                     f"It becomes payable {payment_config.AFFILIATE_HOLD_DAYS} days after the purchase.\n"
+                     f"Earned {access.money(c['earned'])} · waiting {access.money(c['pending'])} · "
+                     f"payable {access.money(c['payable'])} · paid {access.money(c['paid'])}\n"
+                     "To get paid, tap 🆘 Support and send your wallet address (USDT, LTC or BTC).")
+        send(user, text)
     elif name == "info":
         send(user, "AdeleAI Private gives subscribers access to the private group.\n\nPlans: 30 days €5, 90 days €13, 365 days €48. Crypto plans require a new payment to renew.\n\nPayment support: tap 🆘 Support in the menu to open a ticket.")
 
@@ -373,6 +382,22 @@ def handle(update, db):
         except Exception:
             logging.exception("Channel post failed")
             send(user, "Could not publish. Check the channel name and the bot's posting permissions.")
+        return
+    if user == admin_id and text == "/commissions":
+        rows = access.commission_balances(db)
+        if rows:
+            send(user, "Payable commissions:\n" + "\n".join(f"{uid}: {access.money(cents)}" for uid, cents in rows)
+                 + "\n\nAfter you have sent the money, mark it with /payout <user id>.")
+        else:
+            send(user, "No commissions are payable right now.")
+        return
+    if user == admin_id and text.startswith("/payout"):
+        arg = text[len("/payout"):].strip()
+        if not arg.isdigit():
+            send(user, "Usage: /payout <user id>. Marks everything payable for that user as paid.")
+            return
+        total = access.pay_out(db, int(arg))
+        send(user, f"Marked {access.money(total)} as paid for {arg}." if total else "Nothing is payable for that user.")
         return
     if user == admin_id and message.get("reply_to_message") and text:
         reply_id = message["reply_to_message"]["message_id"]
@@ -553,6 +578,7 @@ def check_crypto_payments(db):
             db.execute("INSERT INTO subscriptions VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET expires=excluded.expires", (user, expires))
             db.execute("UPDATE crypto_invoices SET credited=1 WHERE invoice_id=?", (invoice_id,))
             access.referral_qualify(db, user)
+            access.accrue_commission(db, user, f"cb:{invoice_id}", amount)
         try:
             invite(user)
         except Exception:
@@ -590,6 +616,17 @@ def notify_referral_rewards(db):
             logging.exception("Could not notify %s about referral reward %s", referrer, unit)
 
 
+def notify_commissions(db):
+    for commission_id, referrer, cents in access.pending_commission_notices(db):
+        try:
+            send(referrer, f"💶 You earned {access.money(cents)} commission for a purchase by a member you invited. "
+                           f"It becomes payable after {payment_config.AFFILIATE_HOLD_DAYS} days. "
+                           "Tap 🔗 Referral link to see your balance.")
+            access.mark_commission_notified(db, commission_id)
+        except Exception:
+            logging.exception("Could not notify %s about commission %s", referrer, commission_id)
+
+
 def connect():
     # One connection per thread. WAL lets the background checks and the handlers write without blocking each other.
     db = sqlite3.connect(DB, timeout=10)
@@ -605,6 +642,7 @@ def background(interval=30):
             check_crypto_payments(db)
             notify_shkeeper_payments(db)
             notify_referral_rewards(db)
+            notify_commissions(db)
         except Exception:
             logging.exception("Background check failed")
         time.sleep(interval)

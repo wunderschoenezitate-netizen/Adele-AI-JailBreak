@@ -64,3 +64,15 @@ Tests: `python3 -m unittest discover -s tests`.
 ### Telegram Stars
 
 All three plans can be paid with Telegram Stars: the 30-day plan as a subscription that Telegram renews every 30 days (Telegram only allows 30-day periods in Stars), the 90- and 365-day plans as one-time payments. The bot creates the invoice link with `createInvoiceLink`; `pre_checkout_query` and `successful_payment` validate the exact payload and amount before granting or extending access. Prices are set with `PRICE_STARS_30`, `PRICE_STARS_90` and `PRICE_STARS_365` in the bot's environment file (defaults 320, 840 and 3110). The old `PRICE_STARS` still sets the 30-day price if the new variable is absent. Telegram's built-in affiliate program pays commission on Star revenue only, so crypto purchases earn no affiliate commission.
+
+### Affiliate commission (crypto purchases)
+
+Someone who invites a member through their referral link (`https://t.me/<bot>?start=ref_<id>`) earns a share of the price when that member buys with crypto: in the Telegram bot, or on the website or Discord (it counts when the buyer redeems the key in the bot). Telegram Stars purchases are excluded because Telegram's own affiliate program pays on those. Keys created by hand never earn commission.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AFFILIATE_PERCENT` | `30` | Percent of the plan price; `0` switches the commission off |
+| `AFFILIATE_FIRST_PURCHASE_ONLY` | `true` | `false` pays on every purchase of a referred member |
+| `AFFILIATE_HOLD_DAYS` | `7` | Days before a commission becomes payable |
+
+The bot shows each affiliate their balance under "Referral link" and tells them when they earn something. Payouts are manual: the affiliate sends a wallet address through Support, the admin sends the money, then runs `/payout <user id>` in the bot. `/commissions` lists who has a payable balance. The payout command needs SQLite 3.35 or newer.
