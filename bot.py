@@ -692,16 +692,19 @@ def connect():
     return db
 
 
+def run_background_tasks(db):
+    # Every task runs in its own try block: a failing Crypto Pay call must not stop buyers from getting their invitation.
+    for task in (expire_members, check_crypto_payments, notify_shkeeper_payments, notify_commissions):
+        try:
+            task(db)
+        except Exception:
+            logging.exception("Background task %s failed", task.__name__)
+
+
 def background(interval=30):
     db = connect()
     while True:
-        try:
-            expire_members(db)
-            check_crypto_payments(db)
-            notify_shkeeper_payments(db)
-            notify_commissions(db)
-        except Exception:
-            logging.exception("Background check failed")
+        run_background_tasks(db)
         time.sleep(interval)
 
 
