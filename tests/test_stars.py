@@ -224,6 +224,22 @@ class StarsTests(unittest.TestCase):
         say("/working Nope | working", user=5)       # not an admin: nothing is stored
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM working_status").fetchone()[0], 0)
 
+    def test_a_failing_background_task_does_not_stop_the_notifications(self):
+        o = access.create_order(self.db, "telegram", "30", "BTC", tg_user=42,
+                                invoice=lambda c, i, e: ("bc1qaddress0000000000000000000000000", "0.0001"))
+        access.apply_callback(self.db, {"external_id": o["order_id"], "status": "PAID", "paid": True, "fiat": "EUR", "balance_fiat": "5"})
+        def boom(db):
+            raise RuntimeError("Crypto Pay is down")
+        saved = bot.expire_members, bot.check_crypto_payments
+        bot.expire_members = bot.check_crypto_payments = boom
+        try:
+            bot.run_background_tasks(self.db)
+        finally:
+            bot.expire_members, bot.check_crypto_payments = saved
+        self.assertTrue(any(s[0] == 42 and "confirmed" in s[1] for s in self.sent))
+        self.assertTrue(any("single-use invitation" in s[1] for s in self.sent if s[0] == 42))
+        self.assertEqual(self.db.execute("SELECT notified FROM orders WHERE order_id=?", (o["order_id"],)).fetchone()[0], 1)
+
     def test_admin_commission_commands(self):
         self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
         self.db.execute("INSERT INTO commissions (referrer_id, buyer_id, source, cents, created, available_at) VALUES (1, 7, 's', 390, 1, 2)")
