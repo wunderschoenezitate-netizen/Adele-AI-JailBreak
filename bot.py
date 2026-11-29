@@ -24,10 +24,15 @@ PUBLIC_CHANNEL = os.environ.get("PUBLIC_CHANNEL_ID", "")
 PRIVATE_TOPIC_ID = int(os.environ.get("PRIVATE_TOPIC_ID", "0")) or None  # forum topic in the private group
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")  # public posts are mirrored here
 DISCORD_UA = "AdeleAIBot/1.0"
-PRICE = int(os.environ.get("PRICE_STARS", "500"))
-STARS_PLAN = "30"  # Telegram only allows 30-day subscriptions in Stars
-STARS_PERIOD = 2592000
-STARS_PAYLOAD = "adeleai-monthly-v1"
+# Telegram Stars price per plan. PRICE_STARS (the old single price) still sets the 30-day plan when the new variables are absent.
+STARS_PRICES = {
+    "30": int(os.environ.get("PRICE_STARS_30") or os.environ.get("PRICE_STARS") or "320"),
+    "90": int(os.environ.get("PRICE_STARS_90") or "840"),
+    "365": int(os.environ.get("PRICE_STARS_365") or "3110"),
+}
+STARS_PERIOD = 2592000  # Telegram only allows 30-day subscriptions in Stars; longer plans are one-time payments
+STARS_PAYLOADS = {"30": "adeleai-monthly-v1", "90": "adeleai-stars-90-v1", "365": "adeleai-stars-365-v1"}
+STARS_BY_PAYLOAD = {payload: plan for plan, payload in STARS_PAYLOADS.items()}
 CRYPTO_TOKEN = os.environ.get("CRYPTO_PAY_TOKEN", "")
 PLANS = {"30": ("5", 30), "90": ("13", 90), "365": ("48", 365)}
 DB = os.environ.get("DATABASE_PATH", "adeleai.sqlite3")
@@ -106,14 +111,14 @@ def action(name, user, db):
     row = db.execute("SELECT expires FROM subscriptions WHERE user_id=?", (user,)).fetchone()
     active = bool(row and row[0] > time.time())
     if name == "buy":
-        send(user, "AdeleAI Private plans\n\n30 days — €5\n90 days — €13\n365 days — €48\n\nPay with BTC, LTC, ETH, SOL or USDT. The 30-day plan is also available with Telegram Stars (a monthly subscription). Each purchase grants access for the selected period.", {
+        send(user, "AdeleAI Private plans\n\n30 days — €5\n90 days — €13\n365 days — €48\n\nPay with BTC, LTC, ETH, SOL or USDT. All plans are also available with Telegram Stars (30 days as a monthly subscription, 90 and 365 days as a one-time payment). Each purchase grants access for the selected period.", {
             "inline_keyboard": [[{"text": "30 days · €5", "callback_data": "plan_30"}],
                                 [{"text": "90 days · €13", "callback_data": "plan_90"}],
                                 [{"text": "365 days · €48", "callback_data": "plan_365"}]]})
     elif name.startswith("plan_") and name[5:] in PLANS:
         plan = name[5:]
         coins = shkeeper_api.available_coins()
-        stars = plan == STARS_PLAN
+        stars = plan in STARS_PRICES
         if not coins and not CRYPTO_TOKEN and not stars:
             send(user, "Crypto payments are being set up. Please tap 🆘 Support to open a ticket.")
             return
@@ -125,21 +130,30 @@ def action(name, user, db):
         if CRYPTO_TOKEN:
             rows.append([{"text": "Crypto Bot (Telegram wallet)", "callback_data": "cb_" + plan}])
         if stars:
-            rows.append([{"text": f"⭐ Telegram Stars ({PRICE} ⭐ per month)", "callback_data": "stars_" + plan}])
+            suffix = " per month" if plan == "30" else ""
+            rows.append([{"text": f"⭐ Telegram Stars ({STARS_PRICES[plan]} ⭐{suffix})", "callback_data": "stars_" + plan}])
         send(user, f"{days} days · €{price}\n\nChoose how you want to pay:", {"inline_keyboard": rows})
-    elif name == "stars_" + STARS_PLAN:
+    elif name.startswith("stars_") and name[6:] in STARS_PRICES:
+        plan = name[6:]
+        days, amount = PLANS[plan][1], STARS_PRICES[plan]
+        recurring = plan == "30"
+        params = dict(title=f"AdeleAI Private · {days} days", payload=STARS_PAYLOADS[plan], provider_token="", currency="XTR",
+                      prices=[{"label": f"{days} days", "amount": amount}])
+        if recurring:
+            params["description"] = "Access to the private group. Renews every 30 days until you cancel it in Telegram."
+            params["subscription_period"] = STARS_PERIOD
+        else:
+            params["description"] = f"Access to the private group for {days} days. One payment, no renewal."
         try:
-            link = api("createInvoiceLink", title="AdeleAI Private · 30 days",
-                       description="Access to the private group. Renews every 30 days until you cancel it in Telegram.",
-                       payload=STARS_PAYLOAD, provider_token="", currency="XTR",
-                       prices=[{"label": "30 days", "amount": PRICE}], subscription_period=STARS_PERIOD)
+            link = api("createInvoiceLink", **params)
         except Exception:
             logging.exception("Could not create the Stars invoice for %s", user)
             send(user, "Telegram Stars are not available right now. Please pick another payment method or tap 🆘 Support.")
             return
-        send(user, f"⭐ {PRICE} Stars for 30 days of access.\nThis is a subscription: Telegram renews it every 30 days "
-                   "until you cancel it in your Telegram settings. Your invitation arrives here as soon as the payment goes through.",
-             {"inline_keyboard": [[{"text": f"Pay {PRICE} ⭐", "url": link}]]})
+        note = ("This is a subscription: Telegram renews it every 30 days until you cancel it in your Telegram settings."
+                if recurring else "This is a one-time payment and does not renew.")
+        send(user, f"⭐ {amount} Stars for {days} days of access.\n{note} Your invitation arrives here as soon as the payment goes through.",
+             {"inline_keyboard": [[{"text": f"Pay {amount} ⭐", "url": link}]]})
     elif name.startswith("pay_"):
         parts = name.split("_", 2)
         if len(parts) != 3 or parts[1] not in PLANS or parts[2] not in shkeeper_api.available_coins():
@@ -316,7 +330,8 @@ MENU_CHOICES = {"💳 Subscription": "buy", "📊 My status": "status", "🔗 Re
 def handle(update, db):
     if "pre_checkout_query" in update:
         q = update["pre_checkout_query"]
-        valid = q.get("invoice_payload") == STARS_PAYLOAD and q.get("currency") == "XTR" and q.get("total_amount") == PRICE
+        plan = STARS_BY_PAYLOAD.get(q.get("invoice_payload"))
+        valid = plan is not None and q.get("currency") == "XTR" and q.get("total_amount") == STARS_PRICES[plan]
         args = {"pre_checkout_query_id": q["id"], "ok": valid}
         if not valid:
             args["error_message"] = "This invoice is no longer valid. Please start again."
@@ -459,13 +474,17 @@ def handle(update, db):
         return
     payment = message.get("successful_payment")
     if payment:
-        if payment.get("invoice_payload") != STARS_PAYLOAD or payment.get("currency") != "XTR":
+        plan = STARS_BY_PAYLOAD.get(payment.get("invoice_payload"))
+        if plan is None or payment.get("currency") != "XTR" or payment.get("total_amount") != STARS_PRICES[plan]:
             logging.error("Unexpected payment from %s", user)
             return
-        expires = payment.get("subscription_expiration_date", int(time.time()) + 2592000)
-        db.execute("INSERT INTO subscriptions VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET expires=max(expires, excluded.expires)", (user, expires))
-        access.referral_qualify(db, user)
-        db.commit()
+        with db:
+            if plan == "30":
+                expires = payment.get("subscription_expiration_date", int(time.time()) + STARS_PERIOD)
+                db.execute("INSERT INTO subscriptions VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET expires=max(expires, excluded.expires)", (user, expires))
+            else:
+                access.extend_subscription(db, user, PLANS[plan][1])
+            access.referral_qualify(db, user)
         invite(user)
     elif message.get("text", "").split(" ")[0].split("@")[0] == "/start":
         parts = message.get("text", "").split(maxsplit=1)
@@ -602,8 +621,8 @@ def process(update):
 
 
 def main():
-    if PRICE < 1:
-        raise ValueError("PRICE_STARS must be positive")
+    if any(price < 1 for price in STARS_PRICES.values()):
+        raise ValueError("Stars prices must be positive")
     db = connect()
     db.execute("CREATE TABLE IF NOT EXISTS subscriptions (user_id INTEGER PRIMARY KEY, expires INTEGER NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, referrer_id INTEGER)")
