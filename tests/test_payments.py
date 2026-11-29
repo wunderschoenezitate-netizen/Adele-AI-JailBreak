@@ -492,6 +492,28 @@ class WebCallbackTests(unittest.TestCase):
         conn.close()
         return response.status, location
 
+    def test_csp_lets_the_stars_redirect_reach_telegram(self):
+        conn = HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        conn.request("GET", "/")
+        response = conn.getresponse()
+        response.read()
+        csp = response.getheader("Content-Security-Policy")
+        conn.close()
+        self.assertIn("form-action 'self' https://t.me;", csp)
+
+    def test_trial_card_is_shown_by_default_and_hidden_at_price_zero(self):
+        import shkeeper_api as sk
+        saved, original = cfg.STARS_TRIAL_PRICE, sk.available_coins
+        sk.available_coins = lambda: ["BTC"]
+        try:
+            cfg.STARS_TRIAL_PRICE = 50
+            self.assertIn('class="trial"', self.get("/")[1])
+            self.assertIn("start=trial", self.get("/")[1])
+            cfg.STARS_TRIAL_PRICE = 0
+            self.assertNotIn('class="trial"', self.get("/")[1])
+        finally:
+            cfg.STARS_TRIAL_PRICE, sk.available_coins = saved, original
+
     def test_stars_choice_redirects_into_the_bot_without_an_order(self):
         self.assertEqual(self.post_form("plan=90&coin=STARS"), (303, f"https://t.me/{self.web.TG_BOT}?start=stars_90"))
         self.assertEqual(self.post_form("plan=7&coin=STARS")[0], 400)
