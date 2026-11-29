@@ -80,3 +80,12 @@ The bot shows each affiliate their balance under "Referral link" and tells them 
 ### Admin statistics
 
 `/stats` (admin only, in the bot) counts Shkeeper orders created since a zero point: per channel the orders, paid orders with revenue, open orders (inside the one-hour price window) and abandoned ones, plus the number of active subscriptions. `/stats reset` sets the zero point to now, so test orders made before it are not counted. Stars and Crypto Bot purchases are not recorded as orders and do not appear in this list.
+
+### Proof section and Stars-first checkout
+
+The landing page shows a "What's working right now" table and up to three sample outputs. Both stay hidden until you add content, and nothing is filled in by default. The admin edits them in the bot; the last-tested date is the day of the update, so it cannot be set by hand:
+
+- `/working <model> | <working|partial|patched> | <note>` adds or updates a row and sets its date to today; `/working` lists the rows; `/working remove <model>` deletes one.
+- `/sample add <title> | <text>`, `/sample` (list) and `/sample remove <id>` manage the sample outputs (the newest three are shown).
+
+The checkout offers Telegram Stars first and preselected, with crypto as the alternative. Choosing Stars on the website opens the bot with `?start=stars_<plan>`, and the bot sends the invoice. An optional one-time trial paid in Stars (once per Telegram user) is off until you set `PRICE_STARS_TRIAL` in the bot's environment file; `TRIAL_DAYS` sets its length (default 3). The website and the bot read the same price variables, so set them in the shared file.
