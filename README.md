@@ -93,3 +93,5 @@ The checkout offers Telegram Stars first and preselected, with crypto as the alt
 ### Finding an order
 
 `python3 lookup.py recent` lists the newest entries of every payment route (Shkeeper orders for website, Telegram and Discord; the old Discord Litecoin route; Crypto Bot invoices; Telegram Stars payments) plus totals. `python3 lookup.py find <text>` searches by order id or a part of it, crypto address, Telegram or Discord id, access key or Stars charge id. `python3 lookup.py check <order id>` asks Shkeeper about a Shkeeper order and shows whether a payment arrived that was not credited. Access keys are masked unless you add `--keys`. The tool only reads the database. Stars payments are recorded from the moment this feature is deployed, with the Telegram charge id that a refund needs.
+
+The same lookup is available to the admin in the bot: `/orders [count]`, `/find <text>` and `/check <order id>`. Keys are always masked there.
