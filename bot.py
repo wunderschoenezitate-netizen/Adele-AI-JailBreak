@@ -203,7 +203,7 @@ def action(name, user, db):
                      f"It becomes payable {payment_config.AFFILIATE_HOLD_DAYS} days after the purchase.\n"
                      f"Earned {access.money(c['earned'])} · waiting {access.money(c['pending'])} · "
                      f"payable {access.money(c['payable'])} · paid {access.money(c['paid'])}\n"
-                     "To get paid, tap 🆘 Support and send your wallet address (USDT, LTC or BTC).")
+                     "To get paid, tap 🆘 Support and send your wallet address for BTC, LTC, ETH or USDT. Say which coin it is, and for USDT which network (for example Ethereum).")
         send(user, text)
     elif name == "info":
         send(user, "AdeleAI Private gives subscribers access to the private group.\n\nPlans: 30 days €5, 90 days €13, 365 days €48. Crypto plans require a new payment to renew.\n\nPayment support: tap 🆘 Support in the menu to open a ticket.")
