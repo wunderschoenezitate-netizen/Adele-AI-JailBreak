@@ -159,7 +159,7 @@ class StarsTests(unittest.TestCase):
         self.assertIn("No commissions are payable", say("/commissions"))
         self.assertIn("Nothing is payable", say("/payout 1"))
 
-    def test_stars_purchase_counts_for_the_referrer_reward(self):
+    def test_stars_purchase_counts_as_a_subscribed_member(self):
         self.db.execute("INSERT INTO users (user_id, referrer_id) VALUES (7, 1)")
         self.db.commit()
         self.pay(7, int(time.time()) + 30 * 86400)

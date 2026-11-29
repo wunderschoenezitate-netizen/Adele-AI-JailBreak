@@ -192,13 +192,10 @@ def action(name, user, db):
             send(user, "You don't have an active subscription. Tap Subscription to join.")
     elif name == "referral":
         started, subscribed = access.referral_stats(db, user)
-        step = payment_config.REFERRAL_INVITES
         username = api("getMe")["username"]
         text = (f"Your referral link:\nhttps://t.me/{username}?start=ref_{user}\n\n"
                 f"People who started the bot through your link: {started}\n"
-                f"Members who subscribed through your link: {subscribed}\n\n"
-                f"Every {step} subscribed members give you {payment_config.REFERRAL_REWARD_DAYS} days of free access. "
-                f"Progress: {subscribed % step}/{step}")
+                f"Members who subscribed through your link: {subscribed}")
         if payment_config.AFFILIATE_PERCENT > 0:
             c = access.commission_stats(db, user)
             scope = "their first crypto purchase" if payment_config.AFFILIATE_FIRST_ONLY else "each crypto purchase"
@@ -597,25 +594,6 @@ def notify_shkeeper_payments(db):
             logging.exception("Could not notify %s about order %s", user, order_id)
 
 
-def is_group_member(user):
-    try:
-        return api("getChatMember", chat_id=CHANNEL, user_id=user).get("status") in ("member", "administrator", "creator")
-    except Exception:
-        return False
-
-
-def notify_referral_rewards(db):
-    for referrer, unit, days in access.pending_referral_rewards(db):
-        try:
-            send(referrer, f"🎁 {payment_config.REFERRAL_INVITES} members you invited have subscribed. "
-                           f"{days} days of free access were added to your account.")
-            if not is_group_member(referrer):
-                invite(referrer)
-            access.mark_referral_notified(db, referrer, unit)
-        except Exception:
-            logging.exception("Could not notify %s about referral reward %s", referrer, unit)
-
-
 def notify_commissions(db):
     for commission_id, referrer, cents in access.pending_commission_notices(db):
         try:
@@ -641,7 +619,6 @@ def background(interval=30):
             expire_members(db)
             check_crypto_payments(db)
             notify_shkeeper_payments(db)
-            notify_referral_rewards(db)
             notify_commissions(db)
         except Exception:
             logging.exception("Background check failed")
