@@ -95,3 +95,12 @@ The checkout offers Telegram Stars first and preselected, with crypto as the alt
 `python3 lookup.py recent` lists the newest entries of every payment route (Shkeeper orders for website, Telegram and Discord; the old Discord Litecoin route; Crypto Bot invoices; Telegram Stars payments) plus totals. `python3 lookup.py find <text>` searches by order id or a part of it, crypto address, Telegram or Discord id, access key or Stars charge id. `python3 lookup.py check <order id>` asks Shkeeper about a Shkeeper order and shows whether a payment arrived that was not credited. Access keys are masked unless you add `--keys`. The tool only reads the database. Stars payments are recorded from the moment this feature is deployed, with the Telegram charge id that a refund needs.
 
 The same lookup is available to the admin in the bot: `/orders [count]`, `/find <text>` and `/check <order id>`. Keys are always masked there.
+
+## Boost shop (social media boosts on a subdomain)
+
+`boost.py` sells a curated list of services from the Bulk Medya reseller API (`https://bulkmedya.org/api/v2`) on its own host name (`BOOST_HOST`, default `boost.adeleai.org`), served by the same web process. Customers pay in crypto through Shkeeper; invoices are in USD because the provider prices in USD. After the payment is confirmed the order is placed at the provider exactly once. Everything unclear (timeout while ordering, provider error, cancelled or partial delivery) is sent to the admin in the bot and never retried automatically.
+
+Environment (`/opt/adeleai/bot.env` for the bot, `/etc/adele/web.env` for the web service; the web service needs the key because it places the orders):
+`BOOST_API_KEY` (your Bulk Medya key), `BOOST_HOST`, `BOOST_API_URL` (optional), `BOOST_MIN_USD` (smallest order total, default 1).
+
+Admin commands in the bot: `/boost` (status, balance, list), `/boost services [search]`, `/boost add <service id> [label]`, `/boost remove <service id>`, `/boost markup <percent>`, `/boost retry <order id>`, `/boost close <order id>`. The shop stays closed until at least one service is added and a markup is set. Prices follow the provider's current rate: customer price = provider rate x quantity / 1000 x (1 + markup), rounded up to the cent. Orders are refused while the provider balance is lower than their cost. `/orders`, `/find` and `lookup.py` also list boost orders.

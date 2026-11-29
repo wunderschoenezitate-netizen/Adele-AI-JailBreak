@@ -467,6 +467,9 @@ def handle(update, db):
         total = access.pay_out(db, int(arg))
         send(user, f"Marked {access.money(total)} as paid for {arg}." if total else "Nothing is payable for that user.")
         return
+    if user == admin_id and text.split()[:1] == ["/boost"]:
+        send(user, boost_admin(db, text[len("/boost"):].split()))
+        return
     if user == admin_id and text.split()[:1] in (["/orders"], ["/find"], ["/check"]):
         import lookup
         command, _, arg = text.partition(" ")
@@ -707,6 +710,65 @@ def notify_commissions(db):
             logging.exception("Could not notify %s about commission %s", referrer, commission_id)
 
 
+BOOST_USAGE = ("/boost: shop status\n/boost services [search]: list provider services\n/boost add <service id> [label]\n"
+               "/boost remove <service id>\n/boost markup <percent>: your margin on the provider price\n"
+               "/boost retry <order id> · /boost close <order id>")
+
+
+def boost_admin(db, args):
+    import boost
+    try:
+        if not args:
+            markup = boost.get_markup(db)
+            lines = [boost.closed_reason(db) or "Shop is open.",
+                     "Markup: " + (f"{markup}%" if markup is not None else "not set (the shop stays closed until you set it)")]
+            try:
+                lines.append(f"Provider balance: ${boost.provider_balance()}")
+                lines += [f"{s['id']}: {s['label']} · ${s['per_1000']} per 1000 · {s['min']}-{s['max']}" if s["per_1000"] is not None
+                          else f"{s['id']}: {s['label']}" for s in boost.catalogue(db)]
+            except boost.ProviderError as exc:
+                lines.append(f"Provider not reachable: {exc}")
+            return "\n".join(lines + ["", BOOST_USAGE])
+        command, rest = args[0], args[1:]
+        if command == "services":
+            needle = " ".join(rest).lower()
+            found = [(i, s) for i, s in sorted(boost.provider_services(force=True).items())
+                     if needle in f"{s['name']} {s['category']}".lower()]
+            lines = [f"{i}: {s['name']} [{s['category']}] ${s['rate']} per 1000 · {s['min']}-{s['max']}{' · refill' if s['refill'] else ''}"
+                     for i, s in found[:25]]
+            return "\n".join(lines + ([f"... {len(found) - 25} more, narrow the search"] if len(found) > 25 else [])) or "No service matches."
+        if command == "add" and rest and rest[0].isdigit():
+            info = boost.add_service(db, int(rest[0]), " ".join(rest[1:]) or None)
+            return f"Added {rest[0]}: {info['name']}, provider ${info['rate']} per 1000. " + ("" if boost.get_markup(db) is not None else "Set /boost markup <percent> to open the shop.")
+        if command == "remove" and rest and rest[0].isdigit():
+            return "Removed." if boost.remove_service(db, int(rest[0])) else "That service is not in the list."
+        if command == "markup" and len(rest) == 1:
+            boost.set_markup(db, rest[0])
+            return f"Markup set to {boost.get_markup(db)}%."
+        if command == "retry" and len(rest) == 1:
+            return "Queued again." if boost.retry(db, rest[0]) else "Only orders in SUBMIT_FAILED or CHECK can be retried."
+        if command == "close" and len(rest) == 1:
+            return "Closed." if boost.close(db, rest[0]) else "That order cannot be closed."
+    except (ValueError, ArithmeticError) as exc:
+        return f"Not done: {exc}"
+    except boost.ProviderError as exc:
+        return f"Provider error: {exc}"
+    return BOOST_USAGE
+
+
+def notify_boost(db):
+    import boost
+    admin = db.execute("SELECT value FROM settings WHERE key='admin_id'").fetchone()
+    if not admin:
+        return
+    for order_id, key, text in boost.admin_alerts(db):
+        try:
+            send(int(admin[0]), text)
+            boost.mark_alerted(db, order_id, key)
+        except Exception:
+            logging.exception("Could not notify the admin about boost order %s", order_id)
+
+
 def connect():
     # One connection per thread. WAL lets the background checks and the handlers write without blocking each other.
     db = sqlite3.connect(DB, timeout=10)
@@ -716,7 +778,7 @@ def connect():
 
 def run_background_tasks(db):
     # Every task runs in its own try block: a failing Crypto Pay call must not stop buyers from getting their invitation.
-    for task in (expire_members, check_crypto_payments, notify_shkeeper_payments, notify_commissions):
+    for task in (expire_members, check_crypto_payments, notify_shkeeper_payments, notify_commissions, notify_boost):
         try:
             task(db)
         except Exception:
