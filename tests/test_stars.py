@@ -166,6 +166,18 @@ class StarsTests(unittest.TestCase):
         self.assertIn("Since ", say("/stats"))
         self.assertNotIn("Zero point", say("/stats", user=5))  # not an admin: the command is not available
 
+    def test_admin_lookup_commands(self):
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+        self.pay(7, int(time.time()) + 30 * 86400, telegram_payment_charge_id="CHG-LOOK-1")
+        def say(text, user=999):
+            bot.handle({"message": {"chat": {"type": "private"}, "from": {"id": user}, "message_id": 1, "text": text}}, self.db)
+            return self.sent[-1][1]
+        self.assertIn("CHG-LOOK-1", say("/orders"))
+        self.assertIn("CHG-LOOK-1", say("/find CHG-LOOK"))
+        self.assertIn("Usage", say("/find"))
+        self.assertIn("No Shkeeper order", say("/check nope"))
+        self.assertNotIn("CHG-LOOK-1", say("/orders", user=5))  # not an admin
+
     def with_trial(self, price=50):
         import payment_config
         self._trial = payment_config.STARS_TRIAL_PRICE

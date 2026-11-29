@@ -467,6 +467,21 @@ def handle(update, db):
         total = access.pay_out(db, int(arg))
         send(user, f"Marked {access.money(total)} as paid for {arg}." if total else "Nothing is payable for that user.")
         return
+    if user == admin_id and text.split()[:1] in (["/orders"], ["/find"], ["/check"]):
+        import lookup
+        command, _, arg = text.partition(" ")
+        arg = arg.strip()
+        if command == "/orders":
+            lines = lookup.recent(db, int(arg) if arg.isdigit() and 0 < int(arg) <= 30 else 10)
+        elif not arg:
+            lines = ["Usage: /orders [count] · /find <order id part, address, Telegram or Discord id, key, Stars charge id> · /check <order id>"]
+        elif command == "/find":
+            lines = lookup.find(db, arg)
+        else:
+            lines = lookup.check(db, arg)
+        out = "\n".join(lines)
+        send(user, out if len(out) <= 3900 else out[:3900] + "\n… (cut, narrow the search)")
+        return
     if user == admin_id and message.get("reply_to_message") and text:
         reply_id = message["reply_to_message"]["message_id"]
         ticket = db.execute("SELECT user_id FROM support_messages WHERE message_id=?", (reply_id,)).fetchone()
