@@ -188,6 +188,16 @@ class StarsTests(unittest.TestCase):
         bot.action("buy", 5, self.db)
         self.assertNotIn("trial", self.buttons())
 
+    def test_plan_menu_names_only_the_coins_that_are_online(self):
+        shkeeper_api.available_coins = lambda: ["BTC", "ETH"]
+        bot.action("buy", 5, self.db)
+        text = self.sent[-1][1]
+        self.assertIn("Pay with Telegram Stars or with Bitcoin (BTC), Ethereum (ETH).", text)
+        self.assertNotIn("Litecoin", text)
+        shkeeper_api.available_coins = lambda: []
+        bot.action("buy", 5, self.db)
+        self.assertIn("Pay with Telegram Stars.", self.sent[-1][1])
+
     def test_trial_is_hidden_when_no_price_is_set(self):
         self.with_trial(0)
         bot.action("buy", 5, self.db)
