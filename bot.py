@@ -107,7 +107,11 @@ def action(name, user, db):
     row = db.execute("SELECT expires FROM subscriptions WHERE user_id=?", (user,)).fetchone()
     active = bool(row and row[0] > time.time())
     if name == "buy":
-        send(user, "AdeleAI Private plans\n\n30 days — €5\n90 days — €13\n365 days — €48\n\nPay with BTC, LTC, ETH, SOL or USDT. All plans are also available with Telegram Stars (30 days as a monthly subscription, 90 and 365 days as a one-time payment). Each purchase grants access for the selected period.", {
+        online = [payment_config.COIN_LABELS[c] for c in shkeeper_api.available_coins() if c in payment_config.COIN_LABELS]
+        send(user, "AdeleAI Private plans\n\n30 days — €5\n90 days — €13\n365 days — €48\n\nPay with Telegram Stars"
+                   + (f" or with {', '.join(online)}" if online else "")
+                   + ". Stars: the 30-day plan is a monthly subscription, the 90- and 365-day plans are a one-time payment. "
+                     "Each purchase grants access for the selected period.", {
             "inline_keyboard": [[{"text": "30 days · €5", "callback_data": "plan_30"}],
                                 [{"text": "90 days · €13", "callback_data": "plan_90"}],
                                 [{"text": "365 days · €48", "callback_data": "plan_365"}]]

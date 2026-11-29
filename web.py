@@ -514,7 +514,14 @@ def landing(error=""):
                 + "".join(f'<span class="sum-coin" data-coin="{c}">, paid with {html.escape(cfg.COIN_LABELS.get(c, c))}</span>' for c in coins))
     stars_note = ('<p class="fine">Telegram Stars: the 30-day plan is a monthly subscription that renews until you cancel it '
                   'in Telegram. The 90- and 365-day plans are one payment and do not renew.</p>')
-    crypto_note = '' if coins else '<p class="notice">Crypto checkout is paused right now. Telegram Stars still work.</p>'
+    down = [cfg.COIN_LABELS[c] for c in cfg.COINS if c in cfg.COIN_LABELS and c not in coins]
+    if not coins:
+        crypto_note = '<p class="notice" role="status">Crypto checkout is paused right now. Telegram Stars still work.</p>'
+    elif down:
+        crypto_note = (f'<p class="notice" role="status">Temporarily unavailable: {html.escape(", ".join(down))}. '
+                       'Telegram Stars and the other options work.</p>')
+    else:
+        crypto_note = ''
     trial = (f'<a class="trial" href="https://t.me/{bot}?start=trial"><span class="trial-title">Not sure yet? Try {cfg.TRIAL_DAYS} days</span>'
              f'<span class="trial-price">{cfg.STARS_TRIAL_PRICE} ⭐</span>'
              '<span class="trial-note">Paid in Telegram Stars, one trial per person, no renewal</span></a>') if cfg.STARS_TRIAL_PRICE > 0 else ''

@@ -492,6 +492,21 @@ class WebCallbackTests(unittest.TestCase):
         conn.close()
         return response.status, location
 
+    def test_unavailable_coins_are_named_on_the_page(self):
+        import shkeeper_api as sk
+        saved = sk.available_coins, cfg.COINS
+        try:
+            cfg.COINS = ["BTC", "LTC", "ETH"]
+            sk.available_coins = lambda: ["BTC", "ETH"]
+            page = self.get("/")[1]
+            self.assertIn("Temporarily unavailable: Litecoin (LTC).", page)
+            sk.available_coins = lambda: ["BTC", "LTC", "ETH"]
+            self.assertNotIn("Temporarily unavailable", self.get("/")[1])
+            sk.available_coins = lambda: []
+            self.assertIn("Crypto checkout is paused", self.get("/")[1])
+        finally:
+            sk.available_coins, cfg.COINS = saved
+
     def test_csp_lets_the_stars_redirect_reach_telegram(self):
         conn = HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
         conn.request("GET", "/")
