@@ -11,7 +11,7 @@ import re
 import secrets
 import sqlite3
 import time
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 import payment_config as cfg
 
@@ -45,6 +45,11 @@ def init_db(db):
     db.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, referrer_id INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS referral_qualified (user_id INTEGER PRIMARY KEY, referrer_id INTEGER NOT NULL, at INTEGER NOT NULL)")
     db.execute("CREATE INDEX IF NOT EXISTS referral_qualified_referrer ON referral_qualified (referrer_id)")
+    db.execute("""CREATE TABLE IF NOT EXISTS commissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, referrer_id INTEGER NOT NULL, buyer_id INTEGER NOT NULL,
+        source TEXT NOT NULL UNIQUE, cents INTEGER NOT NULL, created INTEGER NOT NULL, available_at INTEGER NOT NULL,
+        paid_at INTEGER, notified INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("CREATE INDEX IF NOT EXISTS commissions_referrer ON commissions (referrer_id)")
     db.execute("""CREATE TABLE IF NOT EXISTS referral_rewards (
         referrer_id INTEGER NOT NULL, unit INTEGER NOT NULL, days INTEGER NOT NULL, created INTEGER NOT NULL,
         notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (referrer_id, unit))""")
@@ -181,10 +186,11 @@ def fulfil(db, order_id, now=None):
                          (now, order_id))
         if cur.rowcount != 1:
             return False
-        tg_user, days = db.execute("SELECT tg_user, days FROM orders WHERE order_id=?", (order_id,)).fetchone()
+        tg_user, days, eur = db.execute("SELECT tg_user, days, eur FROM orders WHERE order_id=?", (order_id,)).fetchone()
         if tg_user is not None:
             extend_subscription(db, tg_user, days, now)
             referral_qualify(db, tg_user, now)
+            accrue_commission(db, tg_user, "order:" + order_id, eur, now)
         else:
             key = new_key()
             db.execute("INSERT INTO keys (key, days, order_id) VALUES (?, ?, ?)", (key, days, order_id))
@@ -194,7 +200,7 @@ def fulfil(db, order_id, now=None):
 
 def redeem_key(db, user, key, now=None):
     """Return an error message, or None when the key was accepted."""
-    row = db.execute("SELECT days, used_by FROM keys WHERE key=?", (key,)).fetchone()
+    row = db.execute("SELECT days, used_by, order_id FROM keys WHERE key=?", (key,)).fetchone()
     if not row:
         return "❌ Key not found. Check the key and try again."
     if row[1] is not None:
@@ -206,6 +212,8 @@ def redeem_key(db, user, key, now=None):
             return "❌ This key was already used."
         extend_subscription(db, user, row[0], now)
         referral_qualify(db, user, now)
+        if row[2]:  # only keys that came from a sale earn commission, not keys made by hand
+            accrue_commission(db, user, "key:" + key, plan_price(row[0]), now)
     return None
 
 
@@ -263,3 +271,75 @@ def pending_referral_rewards(db):
 def mark_referral_notified(db, referrer, unit):
     with db:
         db.execute("UPDATE referral_rewards SET notified=1 WHERE referrer_id=? AND unit=?", (referrer, unit))
+
+
+def money(cents):
+    return f"€{cents // 100}.{cents % 100:02d}"
+
+
+def plan_price(days):
+    """EUR price of the plan with this many days, or None for lengths that are not a plan."""
+    for eur, plan_days in cfg.PLANS.values():
+        if plan_days == days:
+            return Decimal(eur)
+    return None
+
+
+def accrue_commission(db, buyer, source, eur, now=None):
+    """Book the affiliate commission for a crypto purchase by `buyer`. Returns the cents booked now (0 if none).
+
+    Call it inside the transaction that granted the purchase. `source` is unique per purchase, so repeated calls
+    book nothing twice. With AFFILIATE_FIRST_ONLY only a buyer's first purchase earns commission.
+    """
+    now = int(time.time()) if now is None else now
+    if cfg.AFFILIATE_PERCENT <= 0 or eur is None:
+        return 0
+    price = _decimal(eur)
+    if price is None or price <= 0:
+        return 0
+    row = db.execute("SELECT referrer_id FROM users WHERE user_id=?", (buyer,)).fetchone()
+    referrer = row[0] if row else None
+    if referrer is None or referrer == buyer:
+        return 0
+    if cfg.AFFILIATE_FIRST_ONLY and db.execute("SELECT 1 FROM commissions WHERE buyer_id=?", (buyer,)).fetchone():
+        return 0
+    cents = int((price * cfg.AFFILIATE_PERCENT).to_integral_value(rounding=ROUND_HALF_UP))  # EUR x percent = cents
+    if cents <= 0:
+        return 0
+    cur = db.execute("INSERT OR IGNORE INTO commissions (referrer_id, buyer_id, source, cents, created, available_at)"
+                     " VALUES (?, ?, ?, ?, ?, ?)", (referrer, buyer, source, cents, now, now + cfg.AFFILIATE_HOLD_DAYS * 86400))
+    return cents if cur.rowcount == 1 else 0
+
+
+def commission_stats(db, referrer, now=None):
+    now = int(time.time()) if now is None else now
+    rows = db.execute("SELECT cents, available_at, paid_at FROM commissions WHERE referrer_id=?", (referrer,)).fetchall()
+    return {"earned": sum(c for c, _, _ in rows),
+            "paid": sum(c for c, _, p in rows if p is not None),
+            "payable": sum(c for c, a, p in rows if p is None and a <= now),
+            "pending": sum(c for c, a, p in rows if p is None and a > now)}
+
+
+def commission_balances(db, now=None):
+    now = int(time.time()) if now is None else now
+    return db.execute("SELECT referrer_id, SUM(cents) FROM commissions WHERE paid_at IS NULL AND available_at <= ?"
+                      " GROUP BY referrer_id HAVING SUM(cents) > 0 ORDER BY SUM(cents) DESC", (now,)).fetchall()
+
+
+def pay_out(db, referrer, now=None):
+    """Mark everything payable for `referrer` as paid and return the cents. Call it after you sent the money."""
+    now = int(time.time()) if now is None else now
+    with db:
+        # RETURNING (SQLite 3.35+) counts exactly the rows this statement marked, so a second call pays out nothing.
+        rows = db.execute("UPDATE commissions SET paid_at=? WHERE referrer_id=? AND paid_at IS NULL AND available_at <= ?"
+                          " RETURNING cents", (now, referrer, now)).fetchall()
+    return sum(cents for (cents,) in rows)
+
+
+def pending_commission_notices(db):
+    return db.execute("SELECT id, referrer_id, cents FROM commissions WHERE notified=0").fetchall()
+
+
+def mark_commission_notified(db, commission_id):
+    with db:
+        db.execute("UPDATE commissions SET notified=1 WHERE id=?", (commission_id,))

@@ -39,26 +39,29 @@ INSIDE = [
 INCLUDED = [
     "Access to the private Telegram group for the term you pick",
     "Everything posted in the group while your term runs",
+    "Exchange with other members",
     "Support through the Telegram bot",
 ]
 NOT_INCLUDED = [
     "Automatic renewal: every term is a separate payment",
-    "[TODO: weitere Leistungen, die nicht enthalten sind]",
+    "A full unlock from every jailbreak: not every jailbreak works as a full unlock on every model",
 ]
 FAQ = [
     ("What exactly do I get?",
      "Access to the private AdeleAI Telegram group for the term you choose. After payment you get a single-use key, "
-     "and the Telegram bot turns it into your invitation. [TODO: Inhalte der Gruppe genauer beschreiben]"),
+     "and the Telegram bot turns it into your invitation. Inside you find prompts, workflows and updates, and you "
+     "exchange with other members."),
     ("How long is the key valid?",
-     "Your term starts when you redeem the key in the Telegram bot, not when you pay. When the term ends, the bot "
-     "removes you from the group; buy a new term to stay. [TODO: Gültigkeit noch nicht eingelöster Keys festlegen]"),
+     "Your term starts when you redeem the key in the Telegram bot, not when you pay. A key you have not redeemed "
+     "does not expire. When the term ends, the bot removes you from the group; buy a new term to stay."),
     ("What if my payment goes wrong or I send the wrong amount?",
      "If less than the shown amount arrives, your order page says so: send the missing amount to the same address. "
      "A payment that arrives after the one-hour price window is still credited. Coins sent on a different network "
-     "than the one shown cannot be recovered. [TODO: Regel für Überzahlungen und Erstattungen]"),
+     "than the one shown cannot be recovered. For a wrong or extra amount, contact support in the Telegram bot and "
+     "include your order number."),
     ("How do I reach support?",
      "In the Telegram bot, tap 🆘 Support and write your message. Include your order number if you have one. "
-     "[TODO: Support-Kontakt]"),
+     "The bot is the only support contact."),
 ]
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
