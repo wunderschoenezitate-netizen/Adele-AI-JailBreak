@@ -24,12 +24,8 @@ PUBLIC_CHANNEL = os.environ.get("PUBLIC_CHANNEL_ID", "")
 PRIVATE_TOPIC_ID = int(os.environ.get("PRIVATE_TOPIC_ID", "0")) or None  # forum topic in the private group
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")  # public posts are mirrored here
 DISCORD_UA = "AdeleAIBot/1.0"
-# Telegram Stars price per plan. PRICE_STARS (the old single price) still sets the 30-day plan when the new variables are absent.
-STARS_PRICES = {
-    "30": int(os.environ.get("PRICE_STARS_30") or os.environ.get("PRICE_STARS") or "320"),
-    "90": int(os.environ.get("PRICE_STARS_90") or "840"),
-    "365": int(os.environ.get("PRICE_STARS_365") or "3110"),
-}
+STARS_PRICES = payment_config.STARS_PRICES  # Telegram Stars price per plan, shared with the website
+STARS_TRIAL_PAYLOAD = "adeleai-stars-trial-v1"
 STARS_PERIOD = 2592000  # Telegram only allows 30-day subscriptions in Stars; longer plans are one-time payments
 STARS_PAYLOADS = {"30": "adeleai-monthly-v1", "90": "adeleai-stars-90-v1", "365": "adeleai-stars-365-v1"}
 STARS_BY_PAYLOAD = {payload: plan for plan, payload in STARS_PAYLOADS.items()}
@@ -114,7 +110,25 @@ def action(name, user, db):
         send(user, "AdeleAI Private plans\n\n30 days — €5\n90 days — €13\n365 days — €48\n\nPay with BTC, LTC, ETH, SOL or USDT. All plans are also available with Telegram Stars (30 days as a monthly subscription, 90 and 365 days as a one-time payment). Each purchase grants access for the selected period.", {
             "inline_keyboard": [[{"text": "30 days · €5", "callback_data": "plan_30"}],
                                 [{"text": "90 days · €13", "callback_data": "plan_90"}],
-                                [{"text": "365 days · €48", "callback_data": "plan_365"}]]})
+                                [{"text": "365 days · €48", "callback_data": "plan_365"}]]
+                               + ([[{"text": f"🎁 {payment_config.TRIAL_DAYS}-day trial · {payment_config.STARS_TRIAL_PRICE} ⭐",
+                                     "callback_data": "trial"}]] if access.trial_available(db, user) else [])})
+    elif name == "trial":
+        if not access.trial_available(db, user):
+            send(user, "The trial is not available. Tap 💳 Subscription to see the plans.")
+            return
+        days, amount = payment_config.TRIAL_DAYS, payment_config.STARS_TRIAL_PRICE
+        try:
+            link = api("createInvoiceLink", title=f"AdeleAI Private · {days}-day trial", provider_token="", currency="XTR",
+                       description=f"{days} days of access to the private group. One payment, no renewal, once per person.",
+                       payload=STARS_TRIAL_PAYLOAD, prices=[{"label": f"{days} days", "amount": amount}])
+        except Exception:
+            logging.exception("Could not create the trial invoice for %s", user)
+            send(user, "Telegram Stars are not available right now. Please try again later or tap 🆘 Support.")
+            return
+        send(user, f"🎁 {amount} Stars for {days} days of access. This is a one-time payment and does not renew. "
+                   "Your invitation arrives here as soon as the payment goes through.",
+             {"inline_keyboard": [[{"text": f"Pay {amount} ⭐", "url": link}]]})
     elif name.startswith("plan_") and name[5:] in PLANS:
         plan = name[5:]
         coins = shkeeper_api.available_coins()
@@ -333,11 +347,20 @@ def redeem_key(user, key, db):
 MENU_CHOICES = {"💳 Subscription": "buy", "📊 My status": "status", "🔗 Referral link": "referral", "📋 Information": "info"}
 
 
+WORKING_USAGE = ("Usage: /working <model> | <working|partial|patched> | <short note>\n"
+                 "Sets the row and its last-tested date to today. /working remove <model> deletes a row.")
+SAMPLE_USAGE = "Usage: /sample add <title> | <text>   or   /sample remove <id>"
+
+
 def handle(update, db):
     if "pre_checkout_query" in update:
         q = update["pre_checkout_query"]
         plan = STARS_BY_PAYLOAD.get(q.get("invoice_payload"))
-        valid = plan is not None and q.get("currency") == "XTR" and q.get("total_amount") == STARS_PRICES[plan]
+        if q.get("invoice_payload") == STARS_TRIAL_PAYLOAD:
+            valid = (q.get("currency") == "XTR" and q.get("total_amount") == payment_config.STARS_TRIAL_PRICE
+                     and access.trial_available(db, q.get("from", {}).get("id")))
+        else:
+            valid = plan is not None and q.get("currency") == "XTR" and q.get("total_amount") == STARS_PRICES[plan]
         args = {"pre_checkout_query_id": q["id"], "ok": valid}
         if not valid:
             args["error_message"] = "This invoice is no longer valid. Please start again."
@@ -379,6 +402,33 @@ def handle(update, db):
         except Exception:
             logging.exception("Channel post failed")
             send(user, "Could not publish. Check the channel name and the bot's posting permissions.")
+        return
+    if user == admin_id and text.split()[:1] == ["/working"]:
+        arg = text[len("/working"):].strip()
+        if not arg:
+            rows = access.working_rows(db)
+            send(user, "Rows on the website:\n" + "\n".join(f"{m}: {s}" + (f" ({n})" if n else "") for m, s, n, _ in rows)
+                 if rows else "No rows yet.\n" + WORKING_USAGE)
+        elif arg.startswith("remove "):
+            send(user, "Removed." if access.remove_working(db, arg[len("remove "):]) else "No such model.")
+        else:
+            parts = [p.strip() for p in arg.split("|", 2)]
+            error = access.set_working(db, parts[0], parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "") if len(parts) > 1 else WORKING_USAGE
+            send(user, error or f"Saved. The website shows {parts[0]} as {parts[1].lower()}, tested today.")
+        return
+    if user == admin_id and text.split()[:1] == ["/sample"]:
+        arg = text[len("/sample"):].strip()
+        if arg.startswith("remove ") and arg[len("remove "):].strip().isdigit():
+            send(user, "Removed." if access.remove_sample(db, int(arg[len("remove "):])) else "No such sample.")
+        elif arg.startswith("add "):
+            title, _, body = arg[len("add "):].partition("|")
+            sample_id, error = access.add_sample(db, title, body)
+            send(user, error or f"Saved as sample {sample_id}. The website shows the newest three.")
+        elif not arg:
+            rows = access.sample_rows(db, 20)
+            send(user, "\n".join(f"{i}: {t}" for i, t, _, _ in rows) if rows else "No samples yet.\n" + SAMPLE_USAGE)
+        else:
+            send(user, SAMPLE_USAGE)
         return
     if user == admin_id and text.split()[:1] == ["/stats"]:
         if text.split()[1:] == ["reset"]:
@@ -513,6 +563,13 @@ def handle(update, db):
         return
     payment = message.get("successful_payment")
     if payment:
+        if payment.get("invoice_payload") == STARS_TRIAL_PAYLOAD:
+            if payment.get("currency") != "XTR" or payment.get("total_amount") != payment_config.STARS_TRIAL_PRICE:
+                logging.error("Unexpected trial payment from %s", user)
+                return
+            access.grant_trial(db, user)
+            invite(user)
+            return
         plan = STARS_BY_PAYLOAD.get(payment.get("invoice_payload"))
         if plan is None or payment.get("currency") != "XTR" or payment.get("total_amount") != STARS_PRICES[plan]:
             logging.error("Unexpected payment from %s", user)
@@ -538,6 +595,12 @@ def handle(update, db):
                 send(user, "✅ Key accepted. Your access is active.")
                 invite(user)
             menu(user)
+            return
+        if len(parts) == 2 and (parts[1] == "trial" or (parts[1].startswith("stars_") and parts[1][6:] in STARS_PRICES)):
+            # Deep link from the website's Telegram Stars option: t.me/<bot>?start=stars_90 or ?start=trial
+            db.execute("INSERT OR IGNORE INTO users (user_id, referrer_id) VALUES (?, NULL)", (user,))
+            db.commit()
+            action(parts[1], user, db)
             return
         referrer = None
         if len(parts) == 2 and parts[1].startswith("ref_") and parts[1][4:].isdigit():

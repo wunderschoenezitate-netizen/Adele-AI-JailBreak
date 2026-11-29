@@ -157,6 +157,73 @@ class StarsTests(unittest.TestCase):
         self.assertIn("Since ", say("/stats"))
         self.assertNotIn("Zero point", say("/stats", user=5))  # not an admin: the command is not available
 
+    def with_trial(self, price=50):
+        import payment_config
+        self._trial = payment_config.STARS_TRIAL_PRICE
+        payment_config.STARS_TRIAL_PRICE = price
+        self.addCleanup(lambda: setattr(payment_config, "STARS_TRIAL_PRICE", self._trial))
+
+    def test_trial_button_invoice_and_one_time_use(self):
+        self.with_trial(50)
+        bot.action("buy", 5, self.db)
+        self.assertIn("trial", self.buttons())
+        self.calls.clear()
+        bot.action("trial", 5, self.db)
+        data = next(c[1] for c in self.calls if c[0] == "createInvoiceLink")
+        self.assertEqual((data["payload"], data["currency"], data["prices"]), ("adeleai-stars-trial-v1", "XTR", [{"label": "3 days", "amount": 50}]))
+        self.assertNotIn("subscription_period", data)
+        def ask(user=5, **kw):
+            self.calls.clear()
+            q = {"id": "1", "from": {"id": user}, "invoice_payload": "adeleai-stars-trial-v1", "currency": "XTR", "total_amount": 50}
+            q.update(kw)
+            bot.handle({"pre_checkout_query": q}, self.db)
+            return self.calls[-1][1]["ok"]
+        self.assertTrue(ask())
+        self.assertFalse(ask(total_amount=49))
+        before = int(time.time())
+        self.pay(5, payload="adeleai-stars-trial-v1", amount=50)
+        self.assertTrue(before + 3 * 86400 <= self.expires(5) <= int(time.time()) + 3 * 86400)
+        self.assertFalse(ask())                 # the same user cannot buy it twice
+        self.assertTrue(ask(user=6))
+        bot.action("buy", 5, self.db)
+        self.assertNotIn("trial", self.buttons())
+
+    def test_trial_is_hidden_when_no_price_is_set(self):
+        self.with_trial(0)
+        bot.action("buy", 5, self.db)
+        self.assertNotIn("trial", self.buttons())
+        bot.action("trial", 5, self.db)
+        self.assertIn("not available", self.sent[-1][1])
+
+    def test_start_deep_links_from_the_website_open_the_stars_invoice(self):
+        self.with_trial(50)
+        def start(param, user=12):
+            self.calls.clear()
+            bot.handle({"message": {"chat": {"type": "private"}, "from": {"id": user}, "message_id": 1, "text": "/start " + param}}, self.db)
+        start("stars_90")
+        self.assertEqual(next(c[1] for c in self.calls if c[0] == "createInvoiceLink")["prices"][0]["amount"], 840)
+        start("trial")
+        self.assertEqual(next(c[1] for c in self.calls if c[0] == "createInvoiceLink")["payload"], "adeleai-stars-trial-v1")
+        self.assertIsNotNone(self.db.execute("SELECT 1 FROM users WHERE user_id=12").fetchone())
+
+    def test_admin_proof_commands(self):
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+        self.db.commit()
+        def say(text, user=999):
+            bot.handle({"message": {"chat": {"type": "private"}, "from": {"id": user}, "message_id": 1, "text": text}}, self.db)
+            return self.sent[-1][1]
+        self.assertIn("Usage", say("/working Claude"))
+        self.assertIn("Saved", say("/working Claude Sonnet | working | works with the long prompt"))
+        self.assertIn("Claude Sonnet: working (works with the long prompt)", say("/working"))
+        self.assertIn("Status must be", say("/working Claude Sonnet | fine"))
+        self.assertEqual(say("/working remove Claude Sonnet"), "Removed.")
+        self.assertIn("Saved as sample 1", say("/sample add First | hello world"))
+        self.assertIn("1: First", say("/sample"))
+        self.assertEqual(say("/sample remove 1"), "Removed.")
+        n = len(self.sent)
+        say("/working Nope | working", user=5)       # not an admin: nothing is stored
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM working_status").fetchone()[0], 0)
+
     def test_admin_commission_commands(self):
         self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
         self.db.execute("INSERT INTO commissions (referrer_id, buyer_id, source, cents, created, available_at) VALUES (1, 7, 's', 390, 1, 2)")

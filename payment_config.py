@@ -46,6 +46,16 @@ PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://adeleai.org").rstri
 AFFILIATE_PERCENT = min(max(Decimal(os.environ.get("AFFILIATE_PERCENT", "30")), Decimal(0)), Decimal(100))
 AFFILIATE_FIRST_ONLY = os.environ.get("AFFILIATE_FIRST_PURCHASE_ONLY", "true").strip().lower() != "false"
 AFFILIATE_HOLD_DAYS = max(0, int(os.environ.get("AFFILIATE_HOLD_DAYS", "7")))
+# Telegram Stars price per plan (bot and website read the same values). PRICE_STARS, the old single price, still sets
+# the 30-day plan when PRICE_STARS_30 is absent.
+STARS_PRICES = {
+    "30": int(os.environ.get("PRICE_STARS_30") or os.environ.get("PRICE_STARS") or "320"),
+    "90": int(os.environ.get("PRICE_STARS_90") or "840"),
+    "365": int(os.environ.get("PRICE_STARS_365") or "3110"),
+}
+# One-time trial paid in Stars, once per Telegram user. Off while PRICE_STARS_TRIAL is 0 or unset.
+STARS_TRIAL_PRICE = max(0, int(os.environ.get("PRICE_STARS_TRIAL") or "0"))
+TRIAL_DAYS = max(1, int(os.environ.get("TRIAL_DAYS") or "3"))
 CALLBACK_PATH = "/shkeeper/callback"
 CALLBACK_MAX_AGE = 300
 

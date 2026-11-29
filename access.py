@@ -51,6 +51,11 @@ def init_db(db):
         paid_at INTEGER, notified INTEGER NOT NULL DEFAULT 0)""")
     db.execute("CREATE INDEX IF NOT EXISTS commissions_referrer ON commissions (referrer_id)")
     db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS trials (user_id INTEGER PRIMARY KEY, at INTEGER NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS working_status (
+        model TEXT PRIMARY KEY, status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', tested_at INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS samples (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL)""")
     db.commit()
 
 
@@ -355,3 +360,78 @@ def order_funnel(db, now=None):
             row["open" if now - created <= cfg.ORDER_TTL else "abandoned"] += 1
     active = db.execute("SELECT COUNT(*) FROM subscriptions WHERE expires > ?", (now,)).fetchone()[0]
     return since, channels, active
+
+
+# ---- trial: one per Telegram user
+
+def trial_used(db, user):
+    return db.execute("SELECT 1 FROM trials WHERE user_id=?", (user,)).fetchone() is not None
+
+
+def trial_available(db, user):
+    return cfg.STARS_TRIAL_PRICE > 0 and not trial_used(db, user)
+
+
+def grant_trial(db, user, now=None):
+    """Mark the trial used and add its days. Call it for a successful trial payment."""
+    now = int(time.time()) if now is None else now
+    with db:
+        db.execute("INSERT OR IGNORE INTO trials (user_id, at) VALUES (?, ?)", (user, now))
+        return extend_subscription(db, user, cfg.TRIAL_DAYS, now)
+
+
+# ---- proof section: what works right now, and sample outputs. The admin owns the content; dates are set by the
+# bot at the moment of the update, so a "last tested" date always means the day the admin said it.
+
+WORKING_STATUSES = ("working", "partial", "patched")
+MAX_MODEL, MAX_NOTE, MAX_TITLE, MAX_BODY = 60, 160, 80, 1500
+
+
+def set_working(db, model, status, note="", now=None):
+    """Add or update a row. Returns an error message, or None on success."""
+    now = int(time.time()) if now is None else now
+    model, note, status = (model or "").strip(), (note or "").strip(), (status or "").strip().lower()
+    if not model or len(model) > MAX_MODEL:
+        return f"Model name must be 1 to {MAX_MODEL} characters."
+    if status not in WORKING_STATUSES:
+        return "Status must be one of: " + ", ".join(WORKING_STATUSES) + "."
+    if len(note) > MAX_NOTE:
+        return f"Note is limited to {MAX_NOTE} characters."
+    with db:
+        db.execute("INSERT INTO working_status (model, status, note, tested_at) VALUES (?, ?, ?, ?)"
+                   " ON CONFLICT(model) DO UPDATE SET status=excluded.status, note=excluded.note, tested_at=excluded.tested_at",
+                   (model, status, note, now))
+    return None
+
+
+def remove_working(db, model):
+    with db:
+        return db.execute("DELETE FROM working_status WHERE model=?", ((model or "").strip(),)).rowcount == 1
+
+
+def working_rows(db):
+    """(model, status, note, tested_at), working first, then partial, then patched, newest test first."""
+    order = {s: i for i, s in enumerate(WORKING_STATUSES)}
+    rows = db.execute("SELECT model, status, note, tested_at FROM working_status").fetchall()
+    return sorted(rows, key=lambda r: (order.get(r[1], 9), -r[3], r[0].lower()))
+
+
+def add_sample(db, title, body, now=None):
+    now = int(time.time()) if now is None else now
+    title, body = (title or "").strip(), (body or "").strip()
+    if not title or len(title) > MAX_TITLE:
+        return None, f"Title must be 1 to {MAX_TITLE} characters."
+    if not body or len(body) > MAX_BODY:
+        return None, f"Sample text must be 1 to {MAX_BODY} characters."
+    with db:
+        cur = db.execute("INSERT INTO samples (title, body, created) VALUES (?, ?, ?)", (title, body, now))
+    return cur.lastrowid, None
+
+
+def remove_sample(db, sample_id):
+    with db:
+        return db.execute("DELETE FROM samples WHERE id=?", (sample_id,)).rowcount == 1
+
+
+def sample_rows(db, limit=3):
+    return db.execute("SELECT id, title, body, created FROM samples ORDER BY created DESC, id DESC LIMIT ?", (limit,)).fetchall()

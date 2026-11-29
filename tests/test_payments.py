@@ -315,6 +315,56 @@ class StatsTests(Base):
         self.assertEqual((channels["web"]["open"], channels["web"]["abandoned"]), (1, 1))
 
 
+class ProofTests(Base):
+    def test_set_update_remove_and_order(self):
+        self.assertIsNone(access.set_working(self.db, "Claude Sonnet", "working", "note", now=1000))
+        self.assertIsNone(access.set_working(self.db, "Gemini", "Patched", now=2000))
+        self.assertIsNone(access.set_working(self.db, "GPT", "partial", now=3000))
+        self.assertEqual([r[0] for r in access.working_rows(self.db)], ["Claude Sonnet", "GPT", "Gemini"])
+        self.assertIsNone(access.set_working(self.db, "Gemini", "working", now=5000))  # update keeps one row, new date
+        rows = {r[0]: r for r in access.working_rows(self.db)}
+        self.assertEqual((rows["Gemini"][1], rows["Gemini"][3]), ("working", 5000))
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(access.remove_working(self.db, "GPT"))
+        self.assertFalse(access.remove_working(self.db, "GPT"))
+
+    def test_bad_input_is_rejected(self):
+        self.assertIn("Status", access.set_working(self.db, "Model", "great"))
+        self.assertIn("Model name", access.set_working(self.db, "", "working"))
+        self.assertIn("Model name", access.set_working(self.db, "x" * 61, "working"))
+        self.assertIn("Note", access.set_working(self.db, "Model", "working", "n" * 161))
+        self.assertEqual(access.working_rows(self.db), [])
+        self.assertIsNone(access.add_sample(self.db, "", "body")[0])
+        self.assertIsNone(access.add_sample(self.db, "Title", "b" * 1501)[0])
+
+    def test_samples_newest_first_limited_to_three(self):
+        ids = [access.add_sample(self.db, f"T{i}", f"body {i}", now=100 + i)[0] for i in range(5)]
+        self.assertEqual([r[1] for r in access.sample_rows(self.db)], ["T4", "T3", "T2"])
+        self.assertTrue(access.remove_sample(self.db, ids[4]))
+        self.assertEqual([r[1] for r in access.sample_rows(self.db)], ["T3", "T2", "T1"])
+
+
+class TrialTests(Base):
+    def setUp(self):
+        super().setUp()
+        self._price = cfg.STARS_TRIAL_PRICE
+
+    def tearDown(self):
+        cfg.STARS_TRIAL_PRICE = self._price
+        super().tearDown()
+
+    def test_trial_is_off_until_a_price_is_set_and_once_per_user(self):
+        cfg.STARS_TRIAL_PRICE = 0
+        self.assertFalse(access.trial_available(self.db, 5))
+        cfg.STARS_TRIAL_PRICE = 50
+        self.assertTrue(access.trial_available(self.db, 5))
+        with self.db:
+            expires = access.grant_trial(self.db, 5, now=1000)
+        self.assertEqual(expires, 1000 + cfg.TRIAL_DAYS * 86400)
+        self.assertFalse(access.trial_available(self.db, 5))
+        self.assertTrue(access.trial_available(self.db, 6))
+
+
 class QrTests(Base):
     def setUp(self):
         super().setUp()
@@ -411,6 +461,60 @@ class WebCallbackTests(unittest.TestCase):
             response.read()
             self.assertEqual(response.status, expected, path)
         conn.close()
+
+    def get(self, path):
+        conn = HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        conn.request("GET", path)
+        response = conn.getresponse()
+        body = response.read().decode()
+        conn.close()
+        return response.status, body
+
+    def test_stars_is_the_default_payment_and_crypto_stays_an_alternative(self):
+        import shkeeper_api as sk
+        original = sk.available_coins
+        sk.available_coins = lambda: ["BTC", "LTC"]
+        try:
+            status, page = self.get("/")
+        finally:
+            sk.available_coins = original
+        self.assertEqual(status, 200)
+        self.assertLess(page.index('value="STARS"'), page.index('value="BTC"'))
+        self.assertIn('value="STARS" checked', page)
+        self.assertNotIn('value="BTC" checked', page)
+
+    def post_form(self, form):
+        conn = HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        conn.request("POST", "/order", form, {"Content-Type": "application/x-www-form-urlencoded"})
+        response = conn.getresponse()
+        response.read()
+        location = response.getheader("Location")
+        conn.close()
+        return response.status, location
+
+    def test_stars_choice_redirects_into_the_bot_without_an_order(self):
+        self.assertEqual(self.post_form("plan=90&coin=STARS"), (303, f"https://t.me/{self.web.TG_BOT}?start=stars_90"))
+        self.assertEqual(self.post_form("plan=7&coin=STARS")[0], 400)
+
+    def test_proof_section_is_hidden_when_empty_and_escaped_when_filled(self):
+        db = access.connect(self.web.DB)
+        try:
+            status, page = self.get("/")
+            self.assertNotIn("What&#x27;s working right now", page)
+            self.assertNotIn("proof-h", page)
+            access.set_working(db, "Model <b>X</b>", "working", "<script>alert(1)</script>")
+            access.add_sample(db, "Title", "line <img src=x onerror=alert(1)>")
+            status, page = self.get("/")
+        finally:
+            db.execute("DELETE FROM working_status")
+            db.execute("DELETE FROM samples")
+            db.commit()
+            db.close()
+        self.assertIn("proof-h", page)
+        self.assertIn("pill-working", page)
+        self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertNotIn("<img src=x", page)
+        self.assertIn("Model &lt;b&gt;X&lt;/b&gt;", page)
 
     def test_fonts_are_served_and_allowed_by_csp(self):
         conn = HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)

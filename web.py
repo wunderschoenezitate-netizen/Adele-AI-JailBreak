@@ -181,6 +181,9 @@ def icon(name, cls="icon"):
 
 
 def coin_badge(coin):
+    if coin == "STARS":
+        return ('<svg class="coin-badge" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><circle cx="16" cy="16" r="15" fill="#f2c35b"/>'
+                '<path d="M16 6.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5-5.9-3.2-5.9 3.2 1.2-6.5-4.8-4.6 6.6-.9z" fill="#1a1206"/></svg>')
     text, color, _, _ = COIN_META.get(coin, (coin[:4], "#6b6470", coin, None))
     size = "7" if len(text) > 3 else "8.5"
     return (f'<svg class="coin-badge" viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
@@ -317,6 +320,26 @@ box-shadow:0 1px 0 #fff8 inset,0 10px 28px -12px #f2c35b99}
 footer.site{margin-top:4rem;padding:1.5rem 0 calc(2rem + env(safe-area-inset-bottom));border-top:1px solid var(--line);color:var(--text-2);font-size:.9rem;
 display:flex;flex-wrap:wrap;justify-content:space-between;gap:.75rem 2rem}
 footer.site nav{display:flex;flex-wrap:wrap;gap:.5rem 1.25rem}
+.sum-price-stars{display:none;font:500 1.15rem/1 var(--mono);color:var(--gold-hi)}
+.proof{width:100%;border-collapse:collapse;margin:0 0 .5rem}
+.proof th{padding:.6rem .75rem;text-align:left;font-size:.82rem;font-weight:600;color:var(--text-2);border-bottom:1px solid var(--line-2)}
+.proof td{padding:.8rem .75rem;border-bottom:1px solid var(--line);vertical-align:top}
+.ago{color:var(--text-2);font-size:.88rem}
+.pill{display:inline-block;padding:.15rem .65rem;border-radius:99px;font-size:.85rem;font-weight:700;border:1px solid currentColor}
+.pill-working{color:var(--ok)}.pill-partial{color:var(--gold)}.pill-patched{color:var(--warn)}
+.sample-h{margin:1.75rem 0 .8rem}
+.samples{display:grid;gap:.75rem}
+.sample{margin:0;padding:1rem;border:1px solid var(--line);border-radius:var(--radius);background:var(--bg-2)}
+.sample figcaption{margin-bottom:.6rem}
+.sample pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:400 .9rem/1.55 var(--mono);color:var(--text)}
+@media (max-width:45.99rem){
+.proof thead{position:absolute;left:-9999px}
+.proof,.proof tbody,.proof tr,.proof td{display:block;width:100%}
+.proof tr{padding:.8rem 0;border-bottom:1px solid var(--line)}
+.proof td{padding:.2rem 0;border:0}
+.proof td::before{content:attr(data-label);display:block;font-size:.78rem;color:var(--text-2)}
+.proof td[data-label="Model"]{font-weight:700}
+.proof td[data-label="Note"]:empty{display:none}}
 .order{max-width:40rem;margin:1rem auto 0}
 .order .ticket{margin-top:1.4rem;padding-bottom:1.4rem}
 .o-meta{display:flex;justify-content:space-between;align-items:center;gap:1rem;margin-bottom:1rem}
@@ -344,6 +367,7 @@ font:500 .92rem/1.5 var(--mono);word-break:break-all;user-select:all;-webkit-use
 @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}.redact{animation:none;background-position:50% 0}
 .key-live::after{animation:none;transform:scaleX(0)}*{transition:none!important}}
 @media (min-width:46rem){
+.samples{grid-template-columns:repeat(3,1fr)}
 .wrap{padding:0 1.5rem}
 .hero{padding:3rem 0 3.5rem}
 .hero-grid{grid-template-columns:1.1fr .9fr;gap:3rem}
@@ -382,7 +406,7 @@ def page(title, body, refresh=None, extra_css=""):
 <header class="site"><a class="brand" href="/"><img src="/static/img/logo-96.webp" alt="" width="40" height="40">AdeleAI&nbsp;<span>Private</span></a>
 <nav aria-label="Telegram"><a href="https://t.me/{bot}">Telegram bot</a></nav></header>
 <main id="main">{body}</main>
-<footer class="site"><span>Payments are processed in crypto through our own payment server.</span>
+<footer class="site"><span>Pay with Telegram Stars, or in crypto through our own payment server.</span>
 <nav aria-label="Telegram"><a href="https://t.me/{bot}">@{bot}</a></nav></footer>
 </div></body></html>""".encode("utf-8")
 
@@ -401,10 +425,59 @@ def _ticket(label, key_html, foot, cls=""):
 def _summary_css(coins):
     rules = []
     for p in cfg.PLANS:
-        rules.append(f'.checkout:has(input[name="plan"][value="{p}"]:checked) [data-plan="{p}"]{{display:inline}}')
-    for c in coins:
-        rules.append(f'.checkout:has(input[name="coin"][value="{c}"]:checked) [data-coin="{c}"]{{display:inline}}')
+        rules.append(f'.checkout:has(input[name="plan"][value="{p}"]:checked) .sum-plan[data-plan="{p}"],'
+                     f'.checkout:has(input[name="plan"][value="{p}"]:checked) .sum-price[data-plan="{p}"]{{display:inline}}')
+    for c in ["STARS"] + list(coins):
+        rules.append(f'.checkout:has(input[name="coin"][value="{c}"]:checked) .sum-coin[data-coin="{c}"]{{display:inline}}')
+    stars = '.checkout:has(input[name="coin"][value="STARS"]:checked)'
+    rules.append(f'{stars} .sum-price[data-plan]{{display:none}}')
+    for p in cfg.PLANS:
+        rules.append(f'{stars}:has(input[name="plan"][value="{p}"]:checked) .sum-price-stars[data-plan="{p}"]{{display:inline}}')
     return "".join(rules)
+
+
+STATUS_LABEL = {"working": "Working", "partial": "Partly working", "patched": "Patched"}
+
+
+def _ago(ts, now):
+    days = max(0, (now - ts) // 86400)
+    return "today" if days == 0 else ("1 day ago" if days == 1 else f"{days} days ago")
+
+
+def proof_html(now=None):
+    """The 'what's working right now' table and sample outputs. Empty until the admin adds content."""
+    now = int(time.time()) if now is None else now
+    try:
+        db = access.connect(DB)
+        try:
+            rows, samples = access.working_rows(db), access.sample_rows(db)
+        finally:
+            db.close()
+    except Exception:
+        log.exception("Could not read the proof section")
+        return ""
+    if not rows and not samples:
+        return ""
+    out = ['<section class="block" aria-labelledby="proof-h"><h2 id="proof-h">What\'s working right now</h2>']
+    if rows:
+        body = "".join(
+            f'<tr><td data-label="Model">{html.escape(m)}</td>'
+            f'<td data-label="Status"><span class="pill pill-{html.escape(s)}">{STATUS_LABEL.get(s, html.escape(s))}</span></td>'
+            f'<td data-label="Last tested"><time datetime="{time.strftime("%Y-%m-%d", time.gmtime(t))}">'
+            f'{time.strftime("%d %b %Y", time.gmtime(t))}</time> <span class="ago">({_ago(t, now)})</span></td>'
+            f'<td data-label="Note">{html.escape(n)}</td></tr>' for m, s, n, t in rows)
+        out.append('<table class="proof"><thead><tr><th scope="col">Model</th><th scope="col">Status</th>'
+                   f'<th scope="col">Last tested</th><th scope="col">Note</th></tr></thead><tbody>{body}</tbody></table>'
+                   '<p class="fine">Tested by us on the date shown. Providers change their models without notice, so a status can go '
+                   'out of date: the date tells you how fresh it is.</p>')
+    if samples:
+        cards = "".join(f'<figure class="sample"><figcaption><strong>{html.escape(t)}</strong> '
+                        f'<span class="ago">{time.strftime("%d %b %Y", time.gmtime(c))}</span></figcaption>'
+                        f'<pre>{html.escape(b)}</pre></figure>' for _, t, b, c in samples)
+        out.append(f'<h3 class="sample-h">Sample outputs</h3><div class="samples">{cards}</div>'
+                   '<p class="fine">Examples we picked. Results differ by model, version and day.</p>')
+    out.append("</section>")
+    return "".join(out)
 
 
 def landing(error=""):
@@ -412,37 +485,40 @@ def landing(error=""):
     bot = html.escape(TG_BOT)
     err = f'<p class="notice" role="alert">{html.escape(error)}</p>' if error else ""
     cheapest = min(per_month(eur, days) for eur, days in cfg.PLANS.values())
-    if coins:
-        terms = "".join(
-            f'<label class="term"><input type="radio" name="plan" value="{p}"{" checked" if p == "90" else ""}>'
-            f'<span class="term-days">{days} days</span><span class="term-price">€{html.escape(eur)}</span>'
-            f'<span class="term-month">€{per_month(eur, days)} per month</span>{icon("check", "tick")}</label>'
-            for p, (eur, days) in cfg.PLANS.items())
-        tiles = []
-        for i, c in enumerate(coins):
-            _, _, name, net = COIN_META.get(c, (c, "", cfg.COIN_LABELS.get(c, c), None))
-            sub = (f'<span class="coin-net is-net">{html.escape(net)}</span>' if net
-                   else f'<span class="coin-net">{html.escape(COIN_META.get(c, (c,))[0])}</span>')
-            tiles.append(f'<label class="coin{" has-net" if net else ""}"><input type="radio" name="coin" value="{c}"{" checked" if i == 0 else ""}>'
-                         f'{coin_badge(c)}<span class="coin-name">{html.escape(name)}</span>{sub}</label>')
-        if any(COIN_META.get(c, (None,) * 4)[3] for c in coins):
-            tiles.append(f'<p class="net-note">{icon("spark")}<span>USDT runs on more than one network. Send it on the '
-                         'network shown on the tile you pick. A transfer on another network cannot be recovered.</span></p>')
-        sum_plan = "".join(f'<strong class="sum-plan" data-plan="{p}">{days} days</strong>' for p, (_, days) in cfg.PLANS.items())
-        sum_price = "".join(f'<span class="sum-price" data-plan="{p}">€{html.escape(eur)}</span>' for p, (eur, _) in cfg.PLANS.items())
-        sum_coin = "".join(f'<span class="sum-coin" data-coin="{c}">, paid with {html.escape(cfg.COIN_LABELS.get(c, c))}</span>'
-                           for c in coins)
-        checkout = (f'<form class="checkout" method="post" action="/order">{err}'
-                    f'<fieldset><legend>Term</legend><div class="terms">{terms}</div></fieldset>'
-                    f'<fieldset><legend>Pay with</legend><div class="coins">{"".join(tiles)}</div></fieldset>'
-                    '<div class="checkout-bar"><p class="summary"><span><span class="sum-fallback">Your selection</span>'
-                    f'{sum_plan}{sum_coin}</span>{sum_price}</p>'
-                    '<button class="cta" type="submit">Continue to payment</button></div>'
-                    '<p class="fine">The next page shows the exact amount and a payment address. '
-                    'Your key is issued as soon as the payment is confirmed.</p></form>')
-    else:
-        checkout = (f'<div class="checkout">{err}<p class="notice">Checkout on the website is paused right now. '
-                    f'You can still buy in the <a href="https://t.me/{bot}">Telegram bot</a>.</p></div>')
+    terms = "".join(
+        f'<label class="term"><input type="radio" name="plan" value="{p}"{" checked" if p == "90" else ""}>'
+        f'<span class="term-days">{days} days</span><span class="term-price">€{html.escape(eur)}</span>'
+        f'<span class="term-month">€{per_month(eur, days)} per month</span>{icon("check", "tick")}</label>'
+        for p, (eur, days) in cfg.PLANS.items())
+    tiles = [f'<label class="coin"><input type="radio" name="coin" value="STARS" checked>{coin_badge("STARS")}'
+             '<span class="coin-name">Telegram Stars</span><span class="coin-net is-net">One tap inside Telegram</span></label>']
+    for c in coins:
+        _, _, name, net = COIN_META.get(c, (c, "", cfg.COIN_LABELS.get(c, c), None))
+        sub = (f'<span class="coin-net is-net">{html.escape(net)}</span>' if net
+               else f'<span class="coin-net">{html.escape(COIN_META.get(c, (c,))[0])}</span>')
+        tiles.append(f'<label class="coin{" has-net" if net else ""}"><input type="radio" name="coin" value="{c}">'
+                     f'{coin_badge(c)}<span class="coin-name">{html.escape(name)}</span>{sub}</label>')
+    if any(COIN_META.get(c, (None,) * 4)[3] for c in coins):
+        tiles.append(f'<p class="net-note">{icon("spark")}<span>USDT runs on more than one network. Send it on the '
+                     'network shown on the tile you pick. A transfer on another network cannot be recovered.</span></p>')
+    sum_plan = "".join(f'<strong class="sum-plan" data-plan="{p}">{days} days</strong>' for p, (_, days) in cfg.PLANS.items())
+    sum_price = "".join(f'<span class="sum-price" data-plan="{p}">€{html.escape(eur)}</span>' for p, (eur, _) in cfg.PLANS.items())
+    sum_stars = "".join(f'<span class="sum-price-stars" data-plan="{p}">{cfg.STARS_PRICES[p]} ⭐</span>' for p in cfg.PLANS)
+    sum_coin = ('<span class="sum-coin" data-coin="STARS">, paid with Telegram Stars</span>'
+                + "".join(f'<span class="sum-coin" data-coin="{c}">, paid with {html.escape(cfg.COIN_LABELS.get(c, c))}</span>' for c in coins))
+    stars_note = ('<p class="fine">Telegram Stars: the 30-day plan is a monthly subscription that renews until you cancel it '
+                  'in Telegram. The 90- and 365-day plans are one payment and do not renew.</p>')
+    crypto_note = '' if coins else '<p class="notice">Crypto checkout is paused right now. Telegram Stars still work.</p>'
+    trial = (f'<p class="fine">New here? <a href="https://t.me/{bot}?start=trial">Try {cfg.TRIAL_DAYS} days for {cfg.STARS_TRIAL_PRICE} ⭐</a> '
+             'in Telegram. One trial per person, no renewal.</p>') if cfg.STARS_TRIAL_PRICE > 0 else ''
+    checkout = (f'<form class="checkout" method="post" action="/order">{err}{crypto_note}'
+                f'<fieldset><legend>Term</legend><div class="terms">{terms}</div></fieldset>'
+                f'<fieldset><legend>Pay with</legend><div class="coins">{"".join(tiles)}</div></fieldset>'
+                '<div class="checkout-bar"><p class="summary"><span><span class="sum-fallback">Your selection</span>'
+                f'{sum_plan}{sum_coin}</span>{sum_price}{sum_stars}</p>'
+                '<button class="cta" type="submit">Continue to payment</button></div>'
+                '<p class="fine">Stars open in Telegram and pay with one tap. Crypto shows the exact amount and a payment address; '
+                f'your key is issued as soon as the payment is confirmed.</p>{stars_note}{trial}</form>')
     steps = [("term", "Pick a term and a coin", "You get an address and the exact amount to send."),
              ("wallet", "Pay from any wallet", "Your order page updates by itself and shows your key once the payment is confirmed."),
              ("send", "Redeem the key in Telegram", "The bot checks the key and sends your invitation to the private group.")]
@@ -459,8 +535,9 @@ def landing(error=""):
     return page("AdeleAI Private", f"""
 <section class="hero"><div class="hero-bg" aria-hidden="true"></div><div class="hero-grid">
 <div><h1>Your key to AdeleAI Private</h1><p class="lede">{html.escape(TAGLINE)}</p>
-<p class="from">From <b>€{cheapest}</b> per month, paid in crypto.</p></div>
+<p class="from">From <b>€{cheapest}</b> per month with crypto, or pay with Telegram Stars.</p></div>
 {ticket}</div></section>
+{proof_html()}
 <section class="block" aria-labelledby="buy-h"><h2 id="buy-h">Get your key</h2>{checkout}</section>
 <section class="block" aria-labelledby="how-h"><h2 id="how-h">How it works</h2><ol class="timeline">{timeline}</ol></section>
 <section class="block" aria-labelledby="in-h"><h2 id="in-h">Inside the group</h2><div class="features">{features}</div>
@@ -614,6 +691,10 @@ class Handler(BaseHTTPRequestHandler):
     def new_order(self, body):
         form = parse_qs(body.decode("utf-8", "replace"), max_num_fields=10)
         plan, coin = form.get("plan", [""])[0], form.get("coin", [""])[0]
+        if coin == "STARS" and plan in cfg.STARS_PRICES:
+            # Stars are paid inside Telegram: the bot sends the invoice for this plan.
+            self.send_body(303, b"", "text/plain", {"Location": f"https://t.me/{TG_BOT}?start=stars_{plan}"})
+            return
         if plan not in cfg.PLANS or coin not in shkeeper_api.available_coins():
             self.send_body(400, landing("Please choose a plan and an available coin."))
             return
