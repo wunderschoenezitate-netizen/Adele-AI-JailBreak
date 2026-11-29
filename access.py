@@ -50,6 +50,7 @@ def init_db(db):
         source TEXT NOT NULL UNIQUE, cents INTEGER NOT NULL, created INTEGER NOT NULL, available_at INTEGER NOT NULL,
         paid_at INTEGER, notified INTEGER NOT NULL DEFAULT 0)""")
     db.execute("CREATE INDEX IF NOT EXISTS commissions_referrer ON commissions (referrer_id)")
+    db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.commit()
 
 
@@ -320,3 +321,37 @@ def pending_commission_notices(db):
 def mark_commission_notified(db, commission_id):
     with db:
         db.execute("UPDATE commissions SET notified=1 WHERE id=?", (commission_id,))
+
+
+def stats_since(db):
+    """Unix time from which /stats counts orders; 0 until the admin sets a zero point."""
+    row = db.execute("SELECT value FROM settings WHERE key='stats_since'").fetchone()
+    try:
+        return int(row[0]) if row else 0
+    except ValueError:
+        return 0
+
+
+def reset_stats(db, now=None):
+    now = int(time.time()) if now is None else now
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('stats_since', ?)", (str(now),))
+    return now
+
+
+def order_funnel(db, now=None):
+    """Counts of Shkeeper orders created since the zero point, by channel, plus paid revenue in EUR."""
+    now = int(time.time()) if now is None else now
+    since = stats_since(db)
+    channels = {}
+    for channel, status, created, eur in db.execute(
+            "SELECT channel, status, created, eur FROM orders WHERE created >= ?", (since,)):
+        row = channels.setdefault(channel, {"orders": 0, "paid": 0, "open": 0, "abandoned": 0, "revenue": Decimal(0)})
+        row["orders"] += 1
+        if status == "PAID":
+            row["paid"] += 1
+            row["revenue"] += _decimal(eur) or Decimal(0)
+        elif status in ("NEW", "PENDING", "PARTIAL"):
+            row["open" if now - created <= cfg.ORDER_TTL else "abandoned"] += 1
+    active = db.execute("SELECT COUNT(*) FROM subscriptions WHERE expires > ?", (now,)).fetchone()[0]
+    return since, channels, active

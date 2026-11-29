@@ -380,6 +380,23 @@ def handle(update, db):
             logging.exception("Channel post failed")
             send(user, "Could not publish. Check the channel name and the bot's posting permissions.")
         return
+    if user == admin_id and text.split()[:1] == ["/stats"]:
+        if text.split()[1:] == ["reset"]:
+            access.reset_stats(db)
+            send(user, "Zero point set to now. /stats counts only orders created from here on.")
+            return
+        since, channels, active = access.order_funnel(db)
+        lines = ["Since " + (datetime.fromtimestamp(since, timezone.utc).strftime("%d %b %Y, %H:%M UTC") if since else "the beginning")
+                 + " (set a new zero point with /stats reset)"]
+        for channel in sorted(channels):
+            c = channels[channel]
+            lines.append(f"{channel}: {c['orders']} orders · {c['paid']} paid (€{c['revenue']}) · {c['open']} open · {c['abandoned']} abandoned")
+        if not channels:
+            lines.append("No orders yet.")
+        lines.append(f"Active subscriptions (all channels): {active}")
+        lines.append("Counts Shkeeper orders only. Stars and Crypto Bot purchases are not in this list.")
+        send(user, "\n".join(lines))
+        return
     if user == admin_id and text == "/commissions":
         rows = access.commission_balances(db)
         if rows:

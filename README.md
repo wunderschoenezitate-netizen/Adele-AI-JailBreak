@@ -76,3 +76,7 @@ Someone who invites a member through their referral link (`https://t.me/<bot>?st
 | `AFFILIATE_HOLD_DAYS` | `7` | Days before a commission becomes payable |
 
 The bot shows each affiliate their balance under "Referral link" and tells them when they earn something. Payouts are manual: the affiliate sends a wallet address through Support, the admin sends the money, then runs `/payout <user id>` in the bot. `/commissions` lists who has a payable balance. The payout command needs SQLite 3.35 or newer.
+
+### Admin statistics
+
+`/stats` (admin only, in the bot) counts Shkeeper orders created since a zero point: per channel the orders, paid orders with revenue, open orders (inside the one-hour price window) and abandoned ones, plus the number of active subscriptions. `/stats reset` sets the zero point to now, so test orders made before it are not counted. Stars and Crypto Bot purchases are not recorded as orders and do not appear in this list.
