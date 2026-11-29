@@ -25,6 +25,9 @@ PRIVATE_TOPIC_ID = int(os.environ.get("PRIVATE_TOPIC_ID", "0")) or None  # forum
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")  # public posts are mirrored here
 DISCORD_UA = "AdeleAIBot/1.0"
 PRICE = int(os.environ.get("PRICE_STARS", "500"))
+STARS_PLAN = "30"  # Telegram only allows 30-day subscriptions in Stars
+STARS_PERIOD = 2592000
+STARS_PAYLOAD = "adeleai-monthly-v1"
 CRYPTO_TOKEN = os.environ.get("CRYPTO_PAY_TOKEN", "")
 PLANS = {"30": ("5", 30), "90": ("13", 90), "365": ("48", 365)}
 DB = os.environ.get("DATABASE_PATH", "adeleai.sqlite3")
@@ -103,24 +106,40 @@ def action(name, user, db):
     row = db.execute("SELECT expires FROM subscriptions WHERE user_id=?", (user,)).fetchone()
     active = bool(row and row[0] > time.time())
     if name == "buy":
-        send(user, "AdeleAI Private plans\n\n30 days — €5\n90 days — €13\n365 days — €48\n\nPay with BTC, LTC, ETH, SOL or USDT. Each purchase grants access for the selected period.", {
+        send(user, "AdeleAI Private plans\n\n30 days — €5\n90 days — €13\n365 days — €48\n\nPay with BTC, LTC, ETH, SOL or USDT. The 30-day plan is also available with Telegram Stars (a monthly subscription). Each purchase grants access for the selected period.", {
             "inline_keyboard": [[{"text": "30 days · €5", "callback_data": "plan_30"}],
                                 [{"text": "90 days · €13", "callback_data": "plan_90"}],
                                 [{"text": "365 days · €48", "callback_data": "plan_365"}]]})
     elif name.startswith("plan_") and name[5:] in PLANS:
         plan = name[5:]
         coins = shkeeper_api.available_coins()
-        if not coins and not CRYPTO_TOKEN:
+        stars = plan == STARS_PLAN
+        if not coins and not CRYPTO_TOKEN and not stars:
             send(user, "Crypto payments are being set up. Please tap 🆘 Support to open a ticket.")
             return
-        if not coins:
+        if not coins and not stars:
             action("cb_" + plan, user, db)
             return
         price, days = PLANS[plan]
         rows = [[{"text": payment_config.COIN_LABELS[c], "callback_data": f"pay_{plan}_{c}"}] for c in coins]
         if CRYPTO_TOKEN:
             rows.append([{"text": "Crypto Bot (Telegram wallet)", "callback_data": "cb_" + plan}])
+        if stars:
+            rows.append([{"text": f"⭐ Telegram Stars ({PRICE} ⭐ per month)", "callback_data": "stars_" + plan}])
         send(user, f"{days} days · €{price}\n\nChoose how you want to pay:", {"inline_keyboard": rows})
+    elif name == "stars_" + STARS_PLAN:
+        try:
+            link = api("createInvoiceLink", title="AdeleAI Private · 30 days",
+                       description="Access to the private group. Renews every 30 days until you cancel it in Telegram.",
+                       payload=STARS_PAYLOAD, provider_token="", currency="XTR",
+                       prices=[{"label": "30 days", "amount": PRICE}], subscription_period=STARS_PERIOD)
+        except Exception:
+            logging.exception("Could not create the Stars invoice for %s", user)
+            send(user, "Telegram Stars are not available right now. Please pick another payment method or tap 🆘 Support.")
+            return
+        send(user, f"⭐ {PRICE} Stars for 30 days of access.\nThis is a subscription: Telegram renews it every 30 days "
+                   "until you cancel it in your Telegram settings. Your invitation arrives here as soon as the payment goes through.",
+             {"inline_keyboard": [[{"text": f"Pay {PRICE} ⭐", "url": link}]]})
     elif name.startswith("pay_"):
         parts = name.split("_", 2)
         if len(parts) != 3 or parts[1] not in PLANS or parts[2] not in shkeeper_api.available_coins():
@@ -297,7 +316,7 @@ MENU_CHOICES = {"💳 Subscription": "buy", "📊 My status": "status", "🔗 Re
 def handle(update, db):
     if "pre_checkout_query" in update:
         q = update["pre_checkout_query"]
-        valid = q.get("invoice_payload") == "adeleai-monthly-v1" and q.get("currency") == "XTR" and q.get("total_amount") == PRICE
+        valid = q.get("invoice_payload") == STARS_PAYLOAD and q.get("currency") == "XTR" and q.get("total_amount") == PRICE
         args = {"pre_checkout_query_id": q["id"], "ok": valid}
         if not valid:
             args["error_message"] = "This invoice is no longer valid. Please start again."
@@ -440,7 +459,7 @@ def handle(update, db):
         return
     payment = message.get("successful_payment")
     if payment:
-        if payment.get("invoice_payload") != "adeleai-monthly-v1" or payment.get("currency") != "XTR":
+        if payment.get("invoice_payload") != STARS_PAYLOAD or payment.get("currency") != "XTR":
             logging.error("Unexpected payment from %s", user)
             return
         expires = payment.get("subscription_expiration_date", int(time.time()) + 2592000)

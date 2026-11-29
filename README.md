@@ -60,3 +60,7 @@ Tests: `python3 -m unittest discover -s tests`.
 ### Third-party code
 
 `qrcodegen.py` is the QR Code generator library by Project Nayuki (MIT License, https://www.nayuki.io/page/qr-code-generator-library), vendored unchanged so the website needs no extra installs. The fonts under `static/fonts` are licensed under the SIL Open Font License (license files next to them).
+
+### Telegram Stars
+
+The 30-day plan can also be paid with Telegram Stars, as a subscription that Telegram renews every 30 days (Telegram only allows 30-day periods in Stars). The bot creates the invoice link with `createInvoiceLink`; the existing `pre_checkout_query` and `successful_payment` handlers grant and extend access. Set the price with `PRICE_STARS` in the bot's environment file (default 500). Telegram's built-in affiliate program pays commission on Star revenue only, so crypto purchases earn no affiliate commission.
