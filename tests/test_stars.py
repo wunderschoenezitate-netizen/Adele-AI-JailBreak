@@ -146,6 +146,17 @@ class StarsTests(unittest.TestCase):
         self.pay(7, int(time.time()) + 30 * 86400)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM commissions").fetchone()[0], 0)
 
+    def test_admin_stats_command_and_zero_point(self):
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+        self.db.commit()
+        def say(text, user=999):
+            bot.handle({"message": {"chat": {"type": "private"}, "from": {"id": user}, "message_id": 1, "text": text}}, self.db)
+            return self.sent[-1][1]
+        self.assertIn("No orders yet", say("/stats"))
+        self.assertIn("Zero point set", say("/stats reset"))
+        self.assertIn("Since ", say("/stats"))
+        self.assertNotIn("Zero point", say("/stats", user=5))  # not an admin: the command is not available
+
     def test_admin_commission_commands(self):
         self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
         self.db.execute("INSERT INTO commissions (referrer_id, buyer_id, source, cents, created, available_at) VALUES (1, 7, 's', 390, 1, 2)")

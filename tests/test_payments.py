@@ -292,6 +292,29 @@ class AffiliateTests(Base):
         self.assertEqual(access.commission_stats(self.db, 1)["earned"], 0)
 
 
+class StatsTests(Base):
+    def test_counts_start_at_the_zero_point(self):
+        old = access.create_order(self.db, "web", "30", "BTC", invoice=fake_invoice, now=1000)
+        access.apply_callback(self.db, paid(old["order_id"], balance="5"), now=1000)
+        since, channels, _ = access.order_funnel(self.db, now=2000)
+        self.assertEqual((since, channels["web"]["orders"], channels["web"]["paid"]), (0, 1, 1))
+        access.reset_stats(self.db, now=1500)
+        self.assertEqual(access.order_funnel(self.db, now=2000)[1], {})
+        new = access.create_order(self.db, "discord", "90", "LTC", invoice=fake_invoice, now=1600)
+        access.apply_callback(self.db, paid(new["order_id"], balance="13"), now=1700)
+        since, channels, _ = access.order_funnel(self.db, now=2000)
+        self.assertEqual(since, 1500)
+        self.assertEqual(list(channels), ["discord"])
+        self.assertEqual((channels["discord"]["paid"], str(channels["discord"]["revenue"])), (1, "13"))
+
+    def test_open_and_abandoned_are_split_by_the_price_window(self):
+        access.reset_stats(self.db, now=0)
+        access.create_order(self.db, "web", "30", "BTC", invoice=fake_invoice, now=1000)
+        access.create_order(self.db, "web", "30", "BTC", invoice=fake_invoice, now=1000 + cfg.ORDER_TTL + 10)
+        _, channels, _ = access.order_funnel(self.db, now=1000 + cfg.ORDER_TTL + 20)
+        self.assertEqual((channels["web"]["open"], channels["web"]["abandoned"]), (1, 1))
+
+
 class QrTests(Base):
     def setUp(self):
         super().setUp()
