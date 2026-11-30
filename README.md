@@ -104,3 +104,9 @@ Environment (`/opt/adeleai/bot.env` for the bot, `/etc/adele/web.env` for the we
 `BOOST_API_KEY` (your Bulk Medya key), `BOOST_HOST`, `BOOST_API_URL` (optional), `BOOST_MIN_USD` (smallest order total, default 1).
 
 Admin commands in the bot: `/boost` (status, balance, list), `/boost services [search]`, `/boost add <service id> [label]`, `/boost remove <service id>`, `/boost markup <percent>`, `/boost retry <order id>`, `/boost close <order id>`. The shop stays closed until at least one service is added and a markup is set. Prices follow the provider's current rate: customer price = provider rate x quantity / 1000 x (1 + markup), rounded up to the cent. Orders are refused while the provider balance is lower than their cost. `/orders`, `/find` and `lookup.py` also list boost orders.
+
+### Boost bot
+
+`bot_boost.py` is a separate Telegram bot for boost customers (`BOOST_BOT_TOKEN`, username in `BOOST_BOT_USERNAME`, default `adele_boosts_bot`, which the boost pages link to). It runs as its own process because each token may be polled by one process only. Customers use `/status <order id>` or write a question; the admin gets it as a message and answers by replying. Sale and problem alerts stay in the main bot. Create the service by copying the main bot's unit: `sed 's#bot\.py#bot_boost.py#' /etc/systemd/system/adele-bot.service > /etc/systemd/system/adele-boost-bot.service`.
+
+Many products at once: `python3 boost_import.py --list [text]` prints the provider's services (id, category, name, USD per 1000, limits). `python3 boost_import.py services.txt` adds the services in a file with one `id|label` per line; the label is the name customers see, and omitting it uses the provider's name. The order form groups services by the provider's category.

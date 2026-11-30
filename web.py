@@ -23,6 +23,7 @@ DB = os.environ.get("DATABASE_PATH", "adeleai.sqlite3")
 HOST = os.environ.get("WEB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("WEB_PORT", "8088"))
 TG_BOT = os.environ.get("TELEGRAM_BOT_USERNAME", "AdlesesAI_bot")
+BOOST_BOT = os.environ.get("BOOST_BOT_USERNAME", "adele_boosts_bot")
 DISCORD_INVITE = os.environ.get("DISCORD_INVITE_URL", "")
 ORDERS_PER_IP_PER_HOUR = int(os.environ.get("ORDERS_PER_IP_PER_HOUR", "10"))
 MAX_BODY = 256 * 1024
@@ -402,7 +403,7 @@ font:500 .92rem/1.5 var(--mono);word-break:break-all;user-select:all;-webkit-use
 
 def page(title, body, refresh=None, extra_css="", boost_shop=False):
     meta = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""
-    bot = html.escape(TG_BOT)
+    bot = html.escape(BOOST_BOT if boost_shop else TG_BOT)
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">{meta}
 <meta name="theme-color" content="#08070b">
@@ -654,9 +655,11 @@ def boost_landing(error=""):
         msg = reason or ("Payments are paused right now. Please try again shortly." if services else "No services are available yet.")
         form = f'<p class="notice" role="status">{html.escape(msg)}</p>'
     else:
-        options = "".join(
-            f'<option value="{s["id"]}">{html.escape(s["label"])} (${s["per_1000"]} per 1000, {s["min"]} to {s["max"]})</option>'
-            for s in services)
+        groups = {}
+        for s in services:
+            groups.setdefault(s["category"] or "Other", []).append(
+                f'<option value="{s["id"]}">{html.escape(s["label"])} (${s["per_1000"]} per 1000, {s["min"]} to {s["max"]})</option>')
+        options = "".join(f'<optgroup label="{html.escape(name)}">{"".join(items)}</optgroup>' for name, items in groups.items())
         tiles = "".join(
             f'<label class="coin"><input type="radio" name="coin" value="{c}"{" checked" if i == 0 else ""}>{coin_badge(c)}'
             f'<span class="coin-name">{html.escape(COIN_META.get(c, (c, "", cfg.COIN_LABELS.get(c, c), None))[2])}</span></label>'
@@ -684,7 +687,7 @@ def boost_landing(error=""):
 <section class="block" aria-labelledby="buy-h"><h2 id="buy-h">Place an order</h2>{form}</section>
 <section class="block" aria-labelledby="how-h"><h2 id="how-h">How it works</h2><ol class="timeline">{steps}</ol></section>
 <section class="block faq" aria-labelledby="faq-h"><h2 id="faq-h">Questions</h2>{faq_html}
-<p class="fine">Support: <a href="https://t.me/{html.escape(TG_BOT)}">Telegram bot</a>.</p></section>""", extra_css=BOOST_CSS, boost_shop=True)
+<p class="fine">Support: <a href="https://t.me/{html.escape(BOOST_BOT)}">Telegram bot</a>.</p></section>""", extra_css=BOOST_CSS, boost_shop=True)
 
 
 BOOST_STATUS = {
@@ -705,7 +708,7 @@ BOOST_STATUS = {
 def boost_order_page(order):
     now = int(time.time())
     label, css, heading = BOOST_STATUS.get(order["status"], (order["status"], "stamp-bad", "Your order"))
-    bot = html.escape(TG_BOT)
+    bot = html.escape(BOOST_BOT)
     head = (f'<div class="o-meta"><span class="o-no">Order {html.escape(order["order_id"])}</span>'
             f'<span class="stamp {css}">{html.escape(label)}</span></div><h1>{html.escape(heading)}</h1>'
             f'<p class="lede">{html.escape(order["label"])}, {order["quantity"]} for ${html.escape(order["usd"])}</p>')
