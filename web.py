@@ -655,9 +655,12 @@ def boost_landing(error=""):
         msg = reason or ("Payments are paused right now. Please try again shortly." if services else "No services are available yet.")
         form = f'<p class="notice" role="status">{html.escape(msg)}</p>'
     else:
+        def group_of(s):
+            # "TikTok Followers · Basic" is listed under "TikTok Followers"; labels without " · " use the provider's category.
+            return s["label"].split(" · ", 1)[0] if " · " in s["label"] else (s["category"] or "Other")
         groups = {}
-        for s in services:
-            groups.setdefault(s["category"] or "Other", []).append(
+        for s in sorted(services, key=lambda s: (group_of(s), s["rate"])):
+            groups.setdefault(group_of(s), []).append(
                 f'<option value="{s["id"]}">{html.escape(s["label"])} (${s["per_1000"]} per 1000, {s["min"]} to {s["max"]})</option>')
         options = "".join(f'<optgroup label="{html.escape(name)}">{"".join(items)}</optgroup>' for name, items in groups.items())
         tiles = "".join(

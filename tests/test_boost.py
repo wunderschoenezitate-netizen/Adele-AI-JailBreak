@@ -334,3 +334,15 @@ class LargeAnswerTests(unittest.TestCase):
             def __exit__(self, *a): return False
         with mock.patch.object(boost, "urlopen", lambda *a, **k: Response(big)):
             self.assertEqual(len(boost._call("services")), 8000)
+
+
+class TierGroupingTests(BoostCase):
+    def test_labels_with_a_dot_group_together_and_sort_by_price(self):
+        import web
+        boost.import_services(self.db, ["2|TikTok Views · Premium", "1|TikTok Views · Basic"])  # id 1 costs more per 1000 than id 2
+        boost.set_markup(self.db, "0")
+        with mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]), \
+                mock.patch.object(web, "DB", os.path.join(self.tmp.name, "t.sqlite3")):
+            page = web.boost_landing().decode()
+        self.assertEqual(page.count('<optgroup label="TikTok Views">'), 1)
+        self.assertLess(page.index("TikTok Views · Premium"), page.index("TikTok Views · Basic"))  # cheapest first: id 2 (0.10) before id 1 (0.90)
