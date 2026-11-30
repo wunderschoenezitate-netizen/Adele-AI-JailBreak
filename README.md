@@ -108,3 +108,5 @@ Admin commands in the bot: `/boost` (status, balance, list), `/boost services [s
 ### Boost bot
 
 `bot_boost.py` is a separate Telegram bot for boost customers (`BOOST_BOT_TOKEN`, username in `BOOST_BOT_USERNAME`, default `adele_boosts_bot`, which the boost pages link to). It runs as its own process because each token may be polled by one process only. Customers use `/status <order id>` or write a question; the admin gets it as a message and answers by replying. Sale and problem alerts stay in the main bot. Create the service by copying the main bot's unit: `sed 's#bot\.py#bot_boost.py#' /etc/systemd/system/adele-bot.service > /etc/systemd/system/adele-boost-bot.service`.
+
+Many products at once: `python3 boost_import.py --list [text]` prints the provider's services (id, category, name, USD per 1000, limits). `python3 boost_import.py services.txt` adds the services in a file with one `id|label` per line; the label is the name customers see, and omitting it uses the provider's name. The order form groups services by the provider's category.

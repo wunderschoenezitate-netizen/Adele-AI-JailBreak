@@ -136,6 +136,26 @@ def add_service(db, service_id, label=None):
     return info
 
 
+def import_services(db, lines):
+    """Add many services from lines of `id|label` (label optional; blank lines and # comments are skipped).
+    Returns (added, problems). Existing entries are updated; unknown ids are reported and skipped."""
+    live = provider_services(force=True)
+    added, problems = 0, []
+    with db:
+        for number, raw in enumerate(lines, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            ident, _, label = line.partition("|")
+            if not ident.strip().isdigit() or int(ident) not in live:
+                problems.append(f"line {number}: no provider service {ident.strip()!r}")
+                continue
+            db.execute("INSERT OR REPLACE INTO boost_services VALUES (?, ?)",
+                       (int(ident), (label.strip() or live[int(ident)]["name"])[:80]))
+            added += 1
+    return added, problems
+
+
 def remove_service(db, service_id):
     with db:
         return db.execute("DELETE FROM boost_services WHERE service_id=?", (int(service_id),)).rowcount == 1
@@ -150,7 +170,7 @@ def catalogue(db):
     for service_id, label in db.execute("SELECT service_id, label FROM boost_services ORDER BY service_id"):
         info = live.get(service_id)
         if info:
-            out.append({"id": service_id, "label": label, "rate": info["rate"], "min": info["min"], "max": info["max"],
+            out.append({"id": service_id, "label": label, "category": info["category"], "rate": info["rate"], "min": info["min"], "max": info["max"],
                         "per_1000": None if markup is None else sell_price(info["rate"], 1000, markup)})
     return out
 

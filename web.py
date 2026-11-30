@@ -655,9 +655,11 @@ def boost_landing(error=""):
         msg = reason or ("Payments are paused right now. Please try again shortly." if services else "No services are available yet.")
         form = f'<p class="notice" role="status">{html.escape(msg)}</p>'
     else:
-        options = "".join(
-            f'<option value="{s["id"]}">{html.escape(s["label"])} (${s["per_1000"]} per 1000, {s["min"]} to {s["max"]})</option>'
-            for s in services)
+        groups = {}
+        for s in services:
+            groups.setdefault(s["category"] or "Other", []).append(
+                f'<option value="{s["id"]}">{html.escape(s["label"])} (${s["per_1000"]} per 1000, {s["min"]} to {s["max"]})</option>')
+        options = "".join(f'<optgroup label="{html.escape(name)}">{"".join(items)}</optgroup>' for name, items in groups.items())
         tiles = "".join(
             f'<label class="coin"><input type="radio" name="coin" value="{c}"{" checked" if i == 0 else ""}>{coin_badge(c)}'
             f'<span class="coin-name">{html.escape(COIN_META.get(c, (c, "", cfg.COIN_LABELS.get(c, c), None))[2])}</span></label>'

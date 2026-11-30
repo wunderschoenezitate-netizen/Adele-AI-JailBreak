@@ -299,3 +299,24 @@ class BoostBotTests(BoostCase):
         self.db.execute("DELETE FROM settings WHERE key='admin_id'")
         self.db.commit()
         self.assertIn("not available", self.say(7, "hi")[1])
+
+
+class ImportTests(BoostCase):
+    def test_import_adds_updates_and_reports_unknown_ids(self):
+        added, problems = boost.import_services(self.db, ["# comment", "", "1|Clean name", "2", "99|Nope", "x|bad"])
+        self.assertEqual(added, 2)
+        self.assertEqual(len(problems), 2)
+        labels = dict(self.db.execute("SELECT service_id, label FROM boost_services"))
+        self.assertEqual(labels, {1: "Clean name", 2: "Views"})
+        self.assertEqual(boost.import_services(self.db, ["1|Renamed"])[0], 1)
+        self.assertEqual(self.db.execute("SELECT label FROM boost_services WHERE service_id=1").fetchone()[0], "Renamed")
+
+    def test_the_order_form_groups_services_by_category(self):
+        import web
+        boost.import_services(self.db, ["1|Followers", "2|Views"])
+        boost.set_markup(self.db, "20")
+        with mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]), \
+                mock.patch.object(web, "DB", os.path.join(self.tmp.name, "t.sqlite3")):
+            page = web.boost_landing().decode()
+        self.assertEqual(page.count('<optgroup label="TikTok">'), 1)
+        self.assertIn(">Views (", page)
