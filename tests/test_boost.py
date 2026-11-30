@@ -248,3 +248,54 @@ class AdminAndPageTests(BoostCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoostBotTests(BoostCase):
+    def setUp(self):
+        super().setUp()
+        import bot_boost
+        self.bb = bot_boost
+        bot_boost.init_db(self.db)
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+        self.db.commit()
+        self.out, self.next_id = [], 100
+        def send(chat, text):
+            self.next_id += 1
+            self.out.append((chat, text))
+            return {"message_id": self.next_id}
+        self.send = send
+        bot_boost._recent.clear()
+
+    def say(self, user, text, reply_to=None, now=1000):
+        message = {"chat": {"type": "private"}, "from": {"id": user}, "text": text}
+        if reply_to:
+            message["reply_to_message"] = {"message_id": reply_to}
+        self.bb.handle({"message": message}, self.db, self.send, now=now)
+        return self.out[-1]
+
+    def test_status_shows_progress_and_rejects_garbage(self):
+        self.open_shop()
+        order = self.order()
+        self.assertIn("Waiting for your payment", self.say(5, "/status " + order["order_id"].lower())[1])
+        self.pay(order)
+        boost.submit_pending(self.db)
+        self.assertIn("Delivery: Pending", self.say(5, "/status " + order["order_id"])[1])
+        self.assertIn("Send /status followed", self.say(5, "/status nonsense")[1])
+        self.assertIn("Send /status followed", self.say(5, "/status BO-0000000000000000")[1])
+
+    def test_support_goes_to_the_admin_and_the_answer_comes_back(self):
+        self.assertIn("will answer", self.say(5, "Where is my order?")[1])
+        forwarded = self.out[-2]
+        self.assertEqual(forwarded[0], 999)
+        self.assertIn("Where is my order?", forwarded[1])
+        self.say(999, "On its way", reply_to=self.next_id - 1)
+        self.assertEqual(self.out[-2], (5, "Support: On its way"))
+        self.assertIn("Reply to a forwarded", self.say(999, "hello")[1])
+
+    def test_flood_limit_and_no_admin(self):
+        for i in range(5):
+            self.say(6, f"msg {i}")
+        self.assertIn("wait a moment", self.say(6, "again")[1])
+        self.db.execute("DELETE FROM settings WHERE key='admin_id'")
+        self.db.commit()
+        self.assertIn("not available", self.say(7, "hi")[1])

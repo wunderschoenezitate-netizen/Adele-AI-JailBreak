@@ -13,7 +13,7 @@ new=$(git rev-parse "origin/$BRANCH")
 [ "$old" = "$new" ] && exit 0
 
 git reset --hard "origin/$BRANCH"
-if ! python3 -m py_compile bot.py discord_sales.py addresses.py access.py payment_config.py shkeeper_api.py web.py qrcodegen.py lookup.py boost.py; then
+if ! python3 -m py_compile bot.py discord_sales.py addresses.py access.py payment_config.py shkeeper_api.py web.py qrcodegen.py lookup.py boost.py bot_boost.py; then
     git reset --hard "$old"
     echo "update to $new failed to compile; kept $old" >&2
     exit 1
