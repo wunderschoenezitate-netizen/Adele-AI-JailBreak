@@ -32,6 +32,7 @@ MIN_USD = Decimal(os.environ.get("BOOST_MIN_USD", "1"))
 ORDER_ID_RE = re.compile(r"BO-[0-9A-F]{16}")
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32}")
 UA = "AdeleAIShop/1.0"
+MAX_RESPONSE = 40_000_000  # the full service list of a large panel is several megabytes
 TERMINAL = ("Completed", "Canceled", "Cancelled", "Partial", "Refunded")
 UNPAID = ("NEW", "PENDING", "PARTIAL", "REVIEW", "FAILED")
 COLUMNS = ("order_id", "token", "service_id", "label", "link", "quantity", "usd", "cost", "crypto", "address",
@@ -56,7 +57,7 @@ def _call(action, **params):
     request = Request(API_URL, data=body, headers={"User-Agent": UA, "Accept": "application/json"})
     try:
         with urlopen(request, timeout=25) as response:
-            result = json.loads(response.read(2_000_000))
+            result = json.loads(response.read(MAX_RESPONSE))
     except Exception as exc:
         raise ProviderUnreachable(f"{action}: {exc!r}") from exc
     if isinstance(result, dict) and result.get("error"):
@@ -68,9 +69,9 @@ _cache = {"at": 0.0, "services": {}}
 
 
 def provider_services(force=False):
-    """All provider services as {id: {...}}; cached for five minutes."""
+    """All provider services as {id: {...}}; cached for ten minutes."""
     now = time.monotonic()
-    if not force and _cache["services"] and now - _cache["at"] < 300:
+    if not force and _cache["services"] and now - _cache["at"] < 600:
         return _cache["services"]
     services = {}
     for entry in _call("services"):

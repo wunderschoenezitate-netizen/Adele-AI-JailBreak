@@ -320,3 +320,17 @@ class ImportTests(BoostCase):
             page = web.boost_landing().decode()
         self.assertEqual(page.count('<optgroup label="TikTok">'), 1)
         self.assertIn(">Views (", page)
+
+
+class LargeAnswerTests(unittest.TestCase):
+    def test_a_service_list_bigger_than_two_megabytes_is_read_completely(self):
+        import io
+        import json as jsonlib
+        big = jsonlib.dumps([{"service": i, "name": "x" * 300, "type": "Default", "category": "c", "rate": "1", "min": "1", "max": "9",
+                              "refill": False, "cancel": False} for i in range(8000)]).encode()
+        self.assertGreater(len(big), 2_000_000)
+        class Response(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with mock.patch.object(boost, "urlopen", lambda *a, **k: Response(big)):
+            self.assertEqual(len(boost._call("services")), 8000)
