@@ -11,7 +11,7 @@ import threading
 import time
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote
+from urllib.parse import parse_qs, quote, urlparse
 
 import access
 import boost
@@ -90,15 +90,17 @@ _rate_lock = threading.Lock()
 _rate = {}
 
 
-def allow_order(ip, now=None):
+def allow_order(ip, now=None, bucket="order", limit=None):
     now = time.time() if now is None else now
+    limit = ORDERS_PER_IP_PER_HOUR if limit is None else limit
+    key = ip if bucket == "order" else f"{bucket}:{ip}"
     with _rate_lock:
-        recent = [t for t in _rate.get(ip, []) if now - t < 3600]
-        if len(recent) >= ORDERS_PER_IP_PER_HOUR:
-            _rate[ip] = recent
+        recent = [t for t in _rate.get(key, []) if now - t < 3600]
+        if len(recent) >= limit:
+            _rate[key] = recent
             return False
         recent.append(now)
-        _rate[ip] = recent
+        _rate[key] = recent
         if len(_rate) > 10000:
             for key in [k for k, v in _rate.items() if not v or now - v[-1] >= 3600]:
                 del _rate[key]
@@ -459,7 +461,7 @@ def page(title, body, refresh=None, extra_css="", boost_shop=False):
 <a class="skip" href="#main">Skip to content</a>
 <div class="wrap">
 <header class="site"><a class="brand" href="/"><img src="/static/img/logo-96.webp" alt="" width="40" height="40">AdeleAI&nbsp;<span>{"Boost" if boost_shop else "Private"}</span></a>
-<nav aria-label="Telegram"><a href="https://t.me/{bot}">Telegram bot</a></nav></header>
+<nav aria-label="Menu">{'<a href="/cart">Cart</a>' if boost_shop else ""}<a href="https://t.me/{bot}">Telegram bot</a></nav></header>
 <main id="main">{body}</main>
 <footer class="site"><span>{"Pay in crypto through our own payment server." if boost_shop else "Pay with Telegram Stars, or in crypto through our own payment server."}</span>
 <nav aria-label="Telegram"><a href="https://t.me/{bot}">@{bot}</a></nav></footer>
@@ -678,6 +680,13 @@ def order_page(order):
 BOOST_CSS = """
 .boost-form input[type=url],.boost-form input[type=number]{width:100%;box-sizing:border-box;padding:.85rem 1rem;
 border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);color:var(--text);font:inherit;min-height:48px}
+.site nav a+a{margin-left:1.2rem}
+.cart-line{display:grid;gap:.4rem;padding:.9rem 1rem;margin:0 0 .6rem;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+.cart-top{display:flex;justify-content:space-between;gap:1rem;align-items:baseline}.cart-name{font:600 1rem/1.3 var(--display)}
+.cart-price{font:600 1rem/1 var(--mono);color:var(--gold-hi);white-space:nowrap}.cart-link{color:var(--text-2);font-size:.85rem;word-break:break-all}
+.cart-total{display:flex;justify-content:space-between;margin:1rem 0;font:600 1.2rem/1.2 var(--display)}
+.btn2{display:inline-block;width:100%;margin-top:.6rem;padding:.85rem 1rem;border:1.5px solid var(--line-2);border-radius:12px;background:transparent;color:var(--text);font:600 1rem/1 var(--sans);cursor:pointer}.btn2:hover{border-color:var(--gold)}
+.btn-x{padding:.45rem .8rem;border:1px solid var(--line-2);border-radius:8px;background:transparent;color:var(--text-2);cursor:pointer}
 .boost-form .checkout-bar{position:static;margin:0;padding:.5rem 0 1rem;background:none;border:0;box-shadow:none}
 .boost-form label.f{display:block;margin:0 0 1rem}.boost-form label.f>span{display:block;margin:0 0 .4rem;color:var(--text-2)}
 .p-grid{display:grid;gap:1rem;grid-template-columns:repeat(auto-fill,minmax(250px,1fr))}
@@ -760,7 +769,7 @@ def boost_landing(error=""):
             "engagement that they detect as artificial; delivery can differ from the number ordered."),
            ("What if something is not delivered?", "The order page shows the progress. If an order is cancelled or only partly "
             "delivered, contact support in the Telegram bot with your order number."),
-           ("Can I get a refund?", "Not after an order has started, because it is placed at our supplier right away. "
+           ("Can I get a refund?", "Not after an order has started, because it is placed right away. "
             "If we cannot deliver it, contact support with the order number.")]
     faq_html = "".join(f'<details><summary>{html.escape(q)}{icon("plus")}</summary><p>{html.escape(a)}</p></details>' for q, a in faq)
     return page("AdeleAI Boost", f"""
@@ -792,12 +801,14 @@ def boost_product_page(slug, error="", chosen=None):
     default = chosen if chosen in {i["id"] for i in items} else items[min(1, len(items) - 1)]["id"]
     tiers = ""
     for i in items:
-        steps = [q for q in (1000, 5000, 10000) if i["min_order"] <= q <= i["max"]]
-        ladder = ('<span class="tier-ladder">' + " · ".join(f'{q:,} = ${boost.sell_price(i["rate"], q, i["markup"])}' for q in steps) + '</span>') if steps else ""
+        steps = [q for q in (1000, 5000, 10000, 50000) if i["min_order"] <= q <= i["max"]
+                 and boost.cents_up(boost.line_price(i["rate"], q, i["markup"])) >= boost.MIN_USD]
+        ladder = ('<span class="tier-ladder">' + " · ".join(f'{q:,} = ${boost.money(boost.cents_up(boost.line_price(i["rate"], q, i["markup"])))}' for q in steps[:3]) + '</span>') if steps else ""
         tiers += (f'<label class="tier"><input type="radio" name="service" value="{i["id"]}"{" checked" if i["id"] == default else ""}>'
                   f'<span class="tier-top"><span class="tier-name">{html.escape(i["tier"])}</span>'
                   f'<span class="tier-price">${boost.money(i["per_1000"])} <small>per 1000</small></span></span>'
-                  f'<span class="tier-meta">Order {i["min_order"]:,} to {i["max"]:,}</span>{ladder}</label>')
+                  f'<span class="tier-meta">Order {i["min_order"]:,} to {i["max"]:,}'
+                  + (f' · buy directly from {i["direct_min"]:,}' if i["direct_min"] > i["min_order"] else "") + f'</span>{ladder}</label>')
     tiles = "".join(
         f'<label class="coin"><input type="radio" name="coin" value="{c}"{" checked" if n == 0 else ""}>{coin_badge(c)}'
         f'<span class="coin-name">{html.escape(COIN_META.get(c, (c, "", cfg.COIN_LABELS.get(c, c), None))[2])}</span></label>'
@@ -810,8 +821,10 @@ def boost_product_page(slug, error="", chosen=None):
                 '<label class="f"><span>Quantity</span><input type="number" name="quantity" min="1" step="1" inputmode="numeric" required></label>'
                 f'<fieldset><legend>Pay with</legend><div class="coins">{tiles}</div></fieldset>'
                 '<div class="checkout-bar"><p class="summary"><span>You see the total on the next page. Nothing is charged until you send the payment.</span></p>'
-                '<button class="cta" type="submit">Continue to payment</button></div>'
-                f'<p class="fine">The smallest order total is ${boost.money(boost.MIN_USD)}, which sets the smallest quantity for cheap plans.</p></form>')
+                '<button class="cta" type="submit" name="action" value="buy">Buy now</button>'
+                '<button class="btn2" type="submit" name="action" value="cart">Add to cart</button></div>'
+                f'<p class="fine">Buying directly needs an order total of at least ${boost.money(boost.MIN_USD)}. Smaller items can be '
+                f'combined in the cart, the cart total must reach ${boost.money(boost.MIN_USD)}.</p></form>')
     else:
         form = '<p class="notice" role="status">Payments are paused right now. Please try again shortly.</p>'
     info = "".join(f"<li>{html.escape(t)}</li>" for t in bullets)
@@ -885,6 +898,93 @@ def boost_order_page(order):
     return page(f"Order {order['order_id']}", f'<div class="order">{body}</div>', refresh=20, boost_shop=True)
 
 
+def _coin_tiles(coins):
+    return "".join(
+        f'<label class="coin"><input type="radio" name="coin" value="{c}"{" checked" if n == 0 else ""}>{coin_badge(c)}'
+        f'<span class="coin-name">{html.escape(COIN_META.get(c, (c, "", cfg.COIN_LABELS.get(c, c), None))[2])}</span></label>'
+        for n, c in enumerate(coins))
+
+
+def boost_cart_page(summary, error=""):
+    coins = shkeeper_api.available_coins()
+    err = f'<p class="notice" role="alert">{html.escape(error)}</p>' if error else ""
+    crumbs = '<p class="crumbs"><a href="/">Home</a> / Cart</p><h1>Your cart</h1>'
+    if not summary["lines"]:
+        body = (crumbs + f'{err}<p class="lede">Your cart is empty.</p><a class="cta" href="/" style="display:inline-block;width:auto;padding:.9rem 1.4rem">Browse the shop</a>')
+        return page("Cart | AdeleAI Boost", f'<div class="order">{body}</div>', extra_css=BOOST_CSS, boost_shop=True)
+    rows = ""
+    for line in summary["lines"]:
+        price = f'${boost.money(boost.cents_up4(line["price"]))}' if line["available"] else "not available"
+        rows += (f'<div class="cart-line"><div class="cart-top"><span class="cart-name">{html.escape(line["label"])} × {line["quantity"]:,}</span>'
+                 f'<span class="cart-price">{price}</span></div><span class="cart-link">{html.escape(line["link"])}</span>'
+                 f'<form method="post" action="/cart/remove"><input type="hidden" name="line" value="{line["id"]}">'
+                 '<button class="btn-x" type="submit">Remove</button></form></div>')
+    minimum = boost.money(boost.MIN_USD)
+    short = ""
+    if not summary["enough"]:
+        missing = boost.cents_up(boost.MIN_USD - summary["total"])
+        short = (f'<p class="notice" role="status">The cart total must be at least ${minimum}. Add ${boost.money(missing)} more to pay. '
+                 '<a href="/">Keep shopping</a></p>')
+    can_pay = summary["enough"] and summary["ok"] and bool(coins)
+    pay = (f'<form class="boost-form" method="post" action="/cart/checkout"><fieldset><legend>Pay with</legend><div class="coins">{_coin_tiles(coins)}</div></fieldset>'
+           f'<button class="cta" type="submit"{"" if can_pay else " disabled"}>Continue to payment</button>'
+           '<p class="fine">You see the exact crypto amount on the next page. Nothing is charged until you send the payment.</p></form>'
+           if coins else '<p class="notice" role="status">Payments are paused right now. Please try again shortly.</p>')
+    body = (crumbs + err + rows + f'<div class="cart-total"><span>Total</span><span>${boost.money(summary["total"])}</span></div>' + short + pay
+            + '<p class="fine"><a href="/">Add more items</a></p>')
+    return page("Cart | AdeleAI Boost", f'<div class="order">{body}</div>', extra_css=BOOST_CSS, boost_shop=True)
+
+
+LINE_STATE = {"NEW": "Waiting for payment", "PENDING": "Waiting for payment", "PAID": "Starting", "SUBMITTING": "Starting",
+              "SUBMIT_FAILED": "Being checked by support", "CHECK": "Being checked by support", "CLOSED": "Handled by support"}
+
+
+def boost_group_page(grp, lines):
+    now = int(time.time())
+    label, css, heading = BOOST_STATUS.get(grp["status"], (grp["status"], "stamp-bad", "Your order"))
+    bot = html.escape(BOOST_BOT)
+    paid = grp["status"] == "PAID"
+    items = ""
+    for line in lines:
+        if line["status"] == "SUBMITTED":
+            state = (line["provider_status"] or "Pending") + (f', {line["remains"]} remaining' if line["remains"] else "")
+        else:
+            state = LINE_STATE.get(line["status"], line["status"])
+        items += (f'<div class="cart-line"><div class="cart-top"><span class="cart-name">{html.escape(line["label"])} × {line["quantity"]:,}</span>'
+                  f'<span class="cart-price">${boost.money(line["usd"])}</span></div><span class="cart-link">{html.escape(line["link"])}</span>'
+                  + (f'<span class="tier-meta">Status: {html.escape(state)}</span>' if paid else "") + '</div>')
+    head = (f'<div class="o-meta"><span class="o-no">Order {html.escape(grp["group_id"])}</span>'
+            f'<span class="stamp {css}">{html.escape(label)}</span></div><h1>{html.escape(heading)}</h1>'
+            f'<p class="lede">{len(lines)} item{"s" if len(lines) != 1 else ""}, total ${boost.money(grp["usd"])}</p>')
+    support = (f'<p class="notice" style="margin-top:1.4rem">Contact support in <a href="https://t.me/{bot}">the Telegram bot</a> '
+               'and include the order number.</p>')
+    if paid:
+        return page(f"Order {grp['group_id']}", f'<div class="order">{head}{items}</div>', refresh=30, extra_css=BOOST_CSS, boost_shop=True)
+    if grp["status"] in ("REVIEW", "CLOSED"):
+        return page(f"Order {grp['group_id']}", f'<div class="order">{head}{items}{support}</div>', extra_css=BOOST_CSS, boost_shop=True)
+    if grp["status"] in ("NEW", "FAILED") or not grp["address"]:
+        note = '<p class="notice" style="margin-top:1.4rem"><a href="/cart">Back to the cart</a> to get a payment address.</p>'
+        return page(f"Order {grp['group_id']}", f'<div class="order">{head}{items}{note}</div>', extra_css=BOOST_CSS, boost_shop=True)
+    coin = html.escape(cfg.COIN_LABELS.get(grp["crypto"], grp["crypto"]))
+    stale = now > grp["expires"] and grp["status"] == "PENDING"
+    notes = ""
+    if stale:
+        notes += ('<p class="notice" style="margin-top:1.4rem">This amount was calculated more than an hour ago. If you have not paid yet, '
+                  '<a href="/cart">start again from the cart</a>. A payment you already sent is still credited.</p>')
+    if grp["status"] == "PARTIAL":
+        notes += '<p class="notice" style="margin-top:1.4rem">Send the missing amount to the same address.</p>'
+    uri, with_amount = payment_uri(grp["crypto"], grp["address"], None if stale else grp["amount_crypto"])
+    qr_note = ("Scan with your wallet app. The code includes the amount." if with_amount else
+               "Scan with your wallet app. The code holds the address only: enter the amount shown here yourself.")
+    qr = (f'<div class="qr-col"><div class="qr-card">{qr_svg(uri, "Payment QR code for the address shown")}</div><p class="qr-note">{qr_note}</p></div>')
+    body = (head + notes + items
+            + f'<div class="pay-grid"><dl class="pay"><dt>Send exactly</dt><dd class="amount">{html.escape(grp["amount_crypto"])}<small>{coin}</small></dd>'
+            f'<dt>To this address</dt><dd><span class="addr">{html.escape(grp["address"])}</span></dd></dl>{qr}</div>'
+            f'<p class="fine">Send only {coin} on this network. Another coin or network cannot be recovered. '
+            'This page refreshes by itself and starts your order when the payment is confirmed.</p>')
+    return page(f"Order {grp['group_id']}", f'<div class="order">{body}</div>', refresh=20, extra_css=BOOST_CSS, boost_shop=True)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "AdeleAI"
     sys_version = ""
@@ -901,7 +1001,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "same-origin")  # nothing leaves the site, but browsers still send a real Origin on form posts
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self'; form-action 'self' https://t.me; frame-ancestors 'none'; base-uri 'none'")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
@@ -917,6 +1017,71 @@ class Handler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_BODY:
             return None
         return self.rfile.read(length)
+
+    def same_origin(self):
+        """A browser form post from another site carries an Origin header that is not ours; refuse it."""
+        site = self.headers.get("Sec-Fetch-Site")
+        if site and site not in ("same-origin", "none"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True  # older clients send none; the SameSite cookie still protects the cart
+        if origin == "null":
+            return site == "same-origin"
+        return urlparse(origin).netloc.split(":")[0].lower() == BOOST_HOST
+
+    def cart_token(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "boost_cart" and boost.cart_token_ok(value):
+                return value
+        return ""
+
+    def cart_cookie(self, token):
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "") == "https" else ""
+        return {"Set-Cookie": f"boost_cart={token}; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax{secure}"}
+
+    def show_cart(self, error="", status=200):
+        db = access.connect(DB)
+        try:
+            summary = boost.cart_summary(db, self.cart_token())
+        finally:
+            db.close()
+        self.send_body(status, boost_cart_page(summary, error), extra={"Cache-Control": "no-store"})
+
+    def cart_remove(self, body):
+        form = parse_qs(body.decode("utf-8", "replace"), max_num_fields=5)
+        line = form.get("line", [""])[0]
+        db = access.connect(DB)
+        try:
+            if boost.QTY_RE.fullmatch(line):
+                boost.cart_remove(db, self.cart_token(), int(line))
+        finally:
+            db.close()
+        self.send_body(303, b"", "text/plain", {"Location": "/cart"})
+
+    def cart_checkout(self, body):
+        form = parse_qs(body.decode("utf-8", "replace"), max_num_fields=5)
+        coin = form.get("coin", [""])[0]
+        if coin not in shkeeper_api.available_coins():
+            self.show_cart("Please choose an available coin.", 400)
+            return
+        if not allow_order(self.client_ip()):
+            self.show_cart("Too many orders from your connection. Please try again later.", 429)
+            return
+        db = access.connect(DB)
+        try:
+            created = boost.cart_checkout(db, self.cart_token(), coin)
+        except ValueError as exc:
+            self.show_cart(str(exc), 400)
+            return
+        except Exception:
+            log.exception("Boost cart checkout failed")
+            self.show_cart("The payment service is not reachable right now. Please try again shortly.", 502)
+            return
+        finally:
+            db.close()
+        self.send_body(303, b"", "text/plain", {"Location": f"/o/{created['token']}"})
 
     def is_boost(self):
         return self.headers.get("Host", "").split(":")[0].lower() == BOOST_HOST
@@ -944,13 +1109,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_body(404, page("Not found", "<h1>Product not found</h1>", boost_shop=True))
             else:
                 self.send_body(200, found)
+        elif path == "/cart" and self.is_boost():
+            self.show_cart()
         elif path.startswith("/o/") and self.is_boost():
             db = access.connect(DB)
             try:
-                found = boost.order_by_token(db, path[len("/o/"):])
+                token = path[len("/o/"):]
+                grp = boost.group_by_token(db, token)
+                lines = boost.group_lines(db, grp["group_id"]) if grp else []
+                found = None if grp else boost.order_by_token(db, token)
             finally:
                 db.close()
-            if found is None:
+            if grp is not None:
+                self.send_body(200, boost_group_page(grp, lines), extra={"Cache-Control": "no-store"})
+            elif found is None:
                 self.send_body(404, page("Not found", "<h1>Order not found</h1>", boost_shop=True))
             else:
                 self.send_body(200, boost_order_page(found), extra={"Cache-Control": "no-store"})
@@ -975,8 +1147,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == cfg.CALLBACK_PATH:
             self.shkeeper_callback(body)
-        elif path == "/order":
+            return
+        if self.is_boost() and not self.same_origin():
+            self.send_body(403, b"forbidden", "text/plain")
+            return
+        if path == "/order":
             self.new_boost_order(body) if self.is_boost() else self.new_order(body)
+        elif path == "/cart/remove" and self.is_boost():
+            self.cart_remove(body)
+        elif path == "/cart/checkout" and self.is_boost():
+            self.cart_checkout(body)
         else:
             self.send_body(404, b"not found", "text/plain")
 
@@ -1018,12 +1198,29 @@ class Handler(BaseHTTPRequestHandler):
         self.send_body(status, found if found else boost_landing(message))
 
     def new_boost_order(self, body):
-        form = parse_qs(body.decode("utf-8", "replace"), max_num_fields=10)
-        field = lambda name: form.get(name, [""])[0]
-        try:
-            service, quantity = int(field("service")), int(field("quantity"))
-        except ValueError:
-            self.boost_error(400, "Please choose a plan and enter a quantity.")
+        form = parse_qs(body.decode("utf-8", "replace"), max_num_fields=12)
+        field = lambda name: form.get(name, [""])[0].strip()
+        # The browser sends a plan id, a link, a quantity and a coin. Prices are never read from the request.
+        if not (boost.QTY_RE.fullmatch(field("service")) and boost.QTY_RE.fullmatch(field("quantity"))):
+            self.boost_error(400, "Please choose a plan and enter a quantity (digits only).")
+            return
+        service, quantity = int(field("service")), int(field("quantity"))
+        if field("action") == "cart":
+            if not allow_order(self.client_ip(), bucket="cart", limit=120):
+                self.boost_error(429, "Too many requests from your connection. Please try again later.", service)
+                return
+            db = access.connect(DB)
+            token = self.cart_token()
+            try:
+                if not token or db.execute("SELECT 1 FROM boost_carts WHERE token=?", (token,)).fetchone() is None:
+                    token = boost.cart_new(db)
+                boost.cart_add(db, token, service, field("link"), quantity)
+            except ValueError as exc:
+                self.boost_error(400, str(exc), service)
+                return
+            finally:
+                db.close()
+            self.send_body(303, b"", "text/plain", {"Location": "/cart", **self.cart_cookie(token)})
             return
         if field("coin") not in shkeeper_api.available_coins():
             self.boost_error(400, "Please choose an available coin.", service)
@@ -1060,7 +1257,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         db = access.connect(DB)
         try:
-            if isinstance(payload, dict) and str(payload.get("external_id", "")).startswith("BO-"):
+            if isinstance(payload, dict) and str(payload.get("external_id", "")).startswith(("BO-", "BG-")):
                 outcome = boost.apply_callback(db, payload)
             else:
                 outcome = access.apply_callback(db, payload)
