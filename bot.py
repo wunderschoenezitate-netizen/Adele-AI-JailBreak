@@ -712,7 +712,7 @@ def notify_commissions(db):
 
 BOOST_USAGE = ("/boost: shop status\n/boost services [search]: list provider services\n/boost add <service id> [label]\n"
                "/boost remove <service id>\n/boost markup <percent>: your margin on the provider price\n"
-               "/boost describe <product slug> <text> (- clears it; slug like tiktok-followers)\n/boost retry <order id> · /boost close <order id>")
+               "/boost lowbalance <usd>: warn me below this free balance\n/boost describe <product slug> <text> (- clears it; slug like tiktok-followers)\n/boost retry <order id> · /boost close <order id>")
 
 
 def boost_admin(db, args):
@@ -723,7 +723,9 @@ def boost_admin(db, args):
             lines = [boost.closed_reason(db) or "Shop is open.",
                      "Markup: " + (f"{markup}%" if markup is not None else "not set (the shop stays closed until you set it)")]
             try:
-                lines.append(f"Provider balance: ${boost.provider_balance()}")
+                funds, committed, free = boost.free_balance(db)
+                lines.append(f"Provider balance: ${boost.money(funds)} · needed for open orders: ${boost.money(committed)} · free: ${boost.money(free)}"
+                             f" · warning below ${boost.money(boost.get_low_balance(db))}")
                 lines += [f"{s['id']}: {s['label']} · ${boost.money(s['per_1000'])} per 1000 · {s['min_order']}-{s['max']}" if s["per_1000"] is not None
                           else f"{s['id']}: {s['label']}" for s in boost.catalogue(db)]
             except boost.ProviderError as exc:
@@ -745,6 +747,9 @@ def boost_admin(db, args):
         if command == "markup" and len(rest) == 1:
             boost.set_markup(db, rest[0])
             return f"Markup set to {boost.get_markup(db)}%."
+        if command == "lowbalance" and len(rest) == 1:
+            boost.set_low_balance(db, rest[0])
+            return f"You will be warned when the free balance drops below ${boost.money(boost.get_low_balance(db))}."
         if command == "describe" and rest:
             boost.set_description(db, rest[0], " ".join(rest[1:]))
             return ("Description cleared, the default text is used." if len(rest) == 1 or " ".join(rest[1:]).strip() == "-"
@@ -765,6 +770,13 @@ def notify_boost(db):
     admin = db.execute("SELECT value FROM settings WHERE key='admin_id'").fetchone()
     if not admin:
         return
+    try:
+        warning = boost.balance_alert(db)
+        if warning:
+            send(int(admin[0]), warning)
+            boost.balance_alert_sent(db)
+    except Exception:
+        logging.exception("Could not check the Bulk Medya balance")
     for order_id, key, text in boost.admin_alerts(db):
         try:
             send(int(admin[0]), text)

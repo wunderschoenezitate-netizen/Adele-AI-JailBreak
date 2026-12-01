@@ -728,3 +728,110 @@ class QuantityCapTests(BoostCase):
         finally:
             SERVICES[1].clear()
             SERVICES[1].update(original)
+
+
+class BalanceTests(BoostCase):
+    def setUp(self):
+        super().setUp()
+        boost.import_services(self.db, ["1|TikTok Followers · Basic"])  # 0.90 per 1000
+        boost.set_markup(self.db, "0")
+
+    def test_open_orders_reserve_balance_so_the_provider_account_cannot_be_oversold(self):
+        self.provider.balance = "1.50"
+        first = self.order(1000)                      # cost 0.90, free was 1.50
+        with self.assertRaises(ValueError):           # free is now 0.60
+            self.order(1000)
+        self.assertEqual(len(self.invoices), 1)
+        self.assertEqual(boost.committed_cost(self.db), Decimal("0.9000"))
+        later = int(time.time()) + cfg.ORDER_TTL + 5   # the unpaid price window is over: the reservation is released
+        self.assertEqual(boost.committed_cost(self.db, later), Decimal("0"))
+        self.pay(first)
+        self.assertEqual(boost.committed_cost(self.db, later), Decimal("0.9000"))  # paid but not placed yet: still reserved
+        boost.submit_pending(self.db)
+        self.assertEqual(boost.committed_cost(self.db, later), Decimal("0"))      # placed: the provider balance has dropped
+
+    def test_a_reserve_can_be_kept_back(self):
+        self.provider.balance = "1.50"
+        with mock.patch.object(boost, "RESERVE_USD", Decimal("1")):
+            with self.assertRaises(ValueError):
+                self.order(1000)
+        self.order(1000)
+
+    def test_the_admin_is_warned_once_when_the_free_balance_is_low_and_again_only_after_a_top_up(self):
+        self.provider.balance = "4"
+        self.assertIn("balance is low", boost.balance_alert(self.db, now=1000))
+        self.assertIn("balance is low", boost.balance_alert(self.db, now=1400))     # not delivered yet: offered again
+        boost.balance_alert_sent(self.db, now=1400)
+        self.assertIsNone(boost.balance_alert(self.db, now=2000))                   # delivered: nothing new
+        self.provider.balance = "50"
+        self.assertIsNone(boost.balance_alert(self.db, now=3000))                   # topped up
+        self.provider.balance = "4"
+        self.assertIn("balance is low", boost.balance_alert(self.db, now=4000))     # low again: a new warning
+        calls = len([c for c in self.provider.calls if c[0] == "balance"])
+        boost.balance_alert(self.db, now=4100)
+        self.assertEqual(len([c for c in self.provider.calls if c[0] == "balance"]), calls)  # the provider is asked every 5 minutes at most
+
+    def test_the_warning_level_is_set_by_the_admin(self):
+        self.provider.balance = "30"
+        self.assertIsNone(boost.balance_alert(self.db, now=1000))                   # default level is 10
+        boost.set_low_balance(self.db, "40")
+        self.assertIn("warning level $40.00", boost.balance_alert(self.db, now=5000))
+        with self.assertRaises(ValueError):
+            boost.set_low_balance(self.db, "-1")
+
+    def test_orders_refused_for_lack_of_funds_are_queued_again_once_the_balance_can_pay(self):
+        order = self.order(1000)
+        self.pay(order)
+        self.provider.add_result = boost.ProviderError("Not enough funds on balance")
+        boost.submit_pending(self.db)
+        self.assertEqual(boost.order(self.db, order["order_id"])["status"], "SUBMIT_FAILED")
+        self.provider.balance = "0.10"
+        boost.requeue_funds_failures(self.db)
+        self.assertEqual(boost.order(self.db, order["order_id"])["status"], "SUBMIT_FAILED")  # still too little
+        self.provider.balance = "20"
+        self.provider.add_result = {"order": 31}
+        boost.requeue_funds_failures(self.db)
+        boost.submit_pending(self.db)
+        self.assertEqual(boost.order(self.db, order["order_id"])["status"], "SUBMITTED")
+        self.assertEqual(len([c for c in self.provider.calls if c[0] == "add"]), 2)
+
+    def test_other_provider_errors_are_never_retried_automatically(self):
+        order = self.order(1000)
+        self.pay(order)
+        self.provider.add_result = boost.ProviderError("Incorrect link")
+        boost.submit_pending(self.db)
+        self.provider.balance = "999"
+        boost.requeue_funds_failures(self.db)
+        self.assertEqual(boost.order(self.db, order["order_id"])["status"], "SUBMIT_FAILED")
+
+
+class BalanceBotTests(BoostCase):
+    def setUp(self):
+        super().setUp()
+        self.sent = []
+        patch = mock.patch.object(bot, "send", lambda chat, text, markup=None: self.sent.append((chat, text)))
+        patch.start()
+        self.addCleanup(patch.stop)
+        for ddl in ("support_pending (user_id INTEGER PRIMARY KEY)", "admin_post_mode (user_id INTEGER PRIMARY KEY)",
+                    "support_messages (message_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL)"):
+            self.db.execute("CREATE TABLE IF NOT EXISTS " + ddl)
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+        self.db.commit()
+        boost.import_services(self.db, ["1|TikTok Followers · Basic"])
+        boost.set_markup(self.db, "0")
+
+    def say(self, text, user=999):
+        bot.handle({"message": {"chat": {"type": "private"}, "from": {"id": user}, "message_id": 1, "text": text}}, self.db)
+        return self.sent[-1][1]
+
+    def test_status_shows_free_balance_and_the_level_can_be_changed(self):
+        self.provider.balance = "25"
+        self.assertIn("free: $25.00", self.say("/boost"))
+        self.assertIn("warned when the free balance drops below $40.00", self.say("/boost lowbalance 40"))
+
+    def test_the_background_task_sends_the_low_balance_warning_once(self):
+        self.provider.balance = "3"
+        bot.notify_boost(self.db)
+        bot.notify_boost(self.db)
+        warnings = [t for c, t in self.sent if "balance is low" in t]
+        self.assertEqual(len(warnings), 1)
