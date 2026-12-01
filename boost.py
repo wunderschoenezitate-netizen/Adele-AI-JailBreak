@@ -35,6 +35,10 @@ BO_RE = re.compile(r"BO-[0-9A-F]{16}")
 BG_RE = re.compile(r"BG-[0-9A-F]{16}")
 QTY_RE = re.compile(r"[0-9]{1,9}")  # ASCII digits only: no signs, no decimals, no look-alike digits of other scripts
 MAX_LINES = 20
+# Balance that is never promised to customers (fees, rounding, a margin for rate changes).
+RESERVE_USD = Decimal(os.environ.get("BOOST_BALANCE_RESERVE", "0"))
+DEFAULT_LOW_BALANCE = Decimal("10")
+FUNDS_RE = re.compile(r"(not enough|insufficient|low).{0,30}(fund|balance|credit)|(fund|balance|credit).{0,30}(not enough|insufficient|low)", re.I)
 MAX_QTY = 100_000_000  # no single line is larger, whatever limit the provider lists
 # Share of the price that must have arrived. Shkeeper itself marks an invoice paid at 95 %, which would be a 5 % discount.
 MIN_PAID_RATIO = Decimal(os.environ.get("BOOST_MIN_PAID_RATIO", "0.99"))
@@ -366,13 +370,29 @@ def check_line(entries, service_id, link, quantity):
     return entry, link
 
 
-def _funds_cover(cost):
+def committed_cost(db, now=None):
+    """What open orders will still cost at the provider: paid orders not placed yet, and unpaid ones whose price window is open."""
+    now = int(time.time()) if now is None else now
+    row = db.execute("SELECT COALESCE(SUM(CAST(cost AS REAL)), 0) FROM boost_orders WHERE status IN ('PAID','SUBMITTING')"
+                     " OR (status IN ('NEW','PENDING','PARTIAL') AND expires > ?)", (now,)).fetchone()
+    return Decimal(str(row[0])).quantize(Decimal("0.0001"), rounding=ROUND_CEILING)
+
+
+def free_balance(db, now=None):
+    """(provider balance, committed to open orders, what is left to sell). Raises ProviderError when the provider cannot be asked."""
+    funds = provider_balance()
+    committed = committed_cost(db, now)
+    return funds, committed, funds - committed
+
+
+def _funds_cover(db, cost):
+    """Refuse a new order when the provider balance, minus what open orders still need, cannot pay for it."""
     try:
-        funds = provider_balance()
+        funds, committed, free = free_balance(db)
     except ProviderError:
         raise ValueError("This service is temporarily unavailable. Please try again later.")
-    if funds < cost:
-        log.error("Provider balance %s is below the cost %s of a customer order", funds, cost)
+    if free - RESERVE_USD < cost:
+        log.error("Provider balance %s, open orders need %s: not enough for another %s", funds, committed, cost)
         raise ValueError("This service is temporarily unavailable. Please try again later.")
 
 
@@ -395,7 +415,7 @@ def create_order(db, service_id, link, quantity, crypto, invoice=None, now=None)
         raise ValueError(f"This order is ${money(usd)}, the smallest direct purchase is ${money(MIN_USD)}. "
                          "Add it to the cart and combine it with other items.")
     cost = Decimal(entry["rate"]) * quantity / 1000
-    _funds_cover(cost)
+    _funds_cover(db, cost)
     if invoice is None:
         import shkeeper_api
         invoice = shkeeper_api.create_invoice
@@ -435,7 +455,7 @@ def create_group(db, lines, crypto, invoice=None, now=None):
     usd = cents_up(total)
     if usd < MIN_USD:
         raise ValueError(f"The cart total is ${money(usd)}, the minimum is ${money(MIN_USD)}. Add more items to reach it.")
-    _funds_cover(cost)
+    _funds_cover(db, cost)
     if invoice is None:
         import shkeeper_api
         invoice = shkeeper_api.create_invoice
@@ -730,6 +750,78 @@ def refresh_open(db, now=None, every=120):
                 db.execute("UPDATE boost_orders SET last_check=? WHERE order_id=?", (now, order_id))
 
 
+def get_low_balance(db):
+    row = db.execute("SELECT value FROM settings WHERE key='boost_low_balance'").fetchone()
+    try:
+        return Decimal(row[0]) if row else DEFAULT_LOW_BALANCE
+    except InvalidOperation:
+        return DEFAULT_LOW_BALANCE
+
+
+def set_low_balance(db, usd):
+    value = Decimal(str(usd))
+    if not value.is_finite() or value < 0 or value > 100000:
+        raise ValueError("the warning level must be between 0 and 100000 dollars")
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('boost_low_balance', ?)", (str(value),))
+        db.execute("DELETE FROM settings WHERE key='boost_low_alerted'")
+
+
+def balance_alert(db, now=None, every=300):
+    """A warning text when the free provider balance is below the warning level and the admin has not been told yet
+    (confirm with balance_alert_sent after delivering it).
+    Asks the provider at most every `every` seconds. The warning repeats only after the balance was above the level again."""
+    now = int(time.time()) if now is None else now
+    row = db.execute("SELECT value FROM settings WHERE key='boost_balance_checked'").fetchone()
+    if row and now - int(row[0]) < every:
+        return None
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('boost_balance_checked', ?)", (str(now),))
+    try:
+        funds, committed, free = free_balance(db, now)
+    except ProviderError:
+        return None
+    level = get_low_balance(db)
+    alerted = db.execute("SELECT 1 FROM settings WHERE key='boost_low_alerted'").fetchone()
+    if free >= level:
+        if alerted:
+            with db:
+                db.execute("DELETE FROM settings WHERE key='boost_low_alerted'")
+        return None
+    if alerted:
+        return None
+    return (f"Bulk Medya balance is low: ${money(funds)} on the account, ${money(committed)} needed for open orders, "
+            f"${money(free)} free (warning level ${money(level)}). New orders are refused when the free balance cannot pay for them. "
+            "Top up at Bulk Medya.")
+
+
+def balance_alert_sent(db, now=None):
+    """Call this after the warning was really delivered; until then it is offered again on the next check."""
+    now = int(time.time()) if now is None else now
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('boost_low_alerted', ?)", (str(now),))
+
+
+def requeue_funds_failures(db):
+    """Orders the provider refused for lack of funds go back into the queue by themselves once the balance can pay for them.
+    The provider answered with an error, so nothing was ordered and trying again cannot double-charge."""
+    rows = db.execute("SELECT order_id, cost FROM boost_orders WHERE status='SUBMIT_FAILED' AND provider_error IS NOT NULL"
+                      " ORDER BY paid_at LIMIT 20").fetchall()
+    rows = [(i, c) for i, c in rows if FUNDS_RE.search(db.execute("SELECT provider_error FROM boost_orders WHERE order_id=?", (i,)).fetchone()[0] or "")]
+    if not rows:
+        return
+    try:
+        funds = provider_balance()
+    except ProviderError:
+        return
+    for order_id, cost in rows:
+        if funds >= Decimal(cost):
+            funds -= Decimal(cost)
+            with db:
+                db.execute("UPDATE boost_orders SET status='PAID', provider_error=NULL, alerted='' WHERE order_id=? AND status='SUBMIT_FAILED'", (order_id,))
+            log.info("Boost order %s is queued again, the balance covers it now", order_id)
+
+
 def retry(db, order_id):
     """Admin: put a failed or unclear order back in the queue. Check the provider's own order list first."""
     with db:
@@ -792,6 +884,7 @@ def worker(db_path):
     while True:
         try:
             if enabled():
+                requeue_funds_failures(db)
                 submit_pending(db)
                 refresh_open(db)
                 cart_purge(db)
