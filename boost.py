@@ -111,7 +111,11 @@ def provider_balance():
 
 
 def init_db(db):
-    db.execute("CREATE TABLE IF NOT EXISTS boost_services (service_id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS boost_services (service_id INTEGER PRIMARY KEY, label TEXT NOT NULL, price TEXT)")
+    try:
+        db.execute("ALTER TABLE boost_services ADD COLUMN price TEXT")  # a fixed price per 1000 that replaces the markup
+    except sqlite3.OperationalError:
+        pass
     db.execute("""CREATE TABLE IF NOT EXISTS boost_orders (
         order_id TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, service_id INTEGER NOT NULL, label TEXT NOT NULL,
         link TEXT NOT NULL, quantity INTEGER NOT NULL, usd TEXT NOT NULL, cost TEXT NOT NULL, crypto TEXT NOT NULL,
@@ -154,37 +158,39 @@ def set_markup(db, percent):
         db.execute("INSERT OR REPLACE INTO settings VALUES ('boost_markup', ?)", (str(value),))
 
 
-def per_1000(rate, markup):
+def per_1000(rate, markup, fixed=None):
     """The list price per 1000 units, exactly what a customer is charged per 1000. From $1 up it is rounded down to the
     cent (1.4314 -> 1.43); below $1 it keeps up to four decimals, rounded up (0.02625 -> 0.0263)."""
+    if fixed is not None:
+        return Decimal(fixed).quantize(Decimal("0.0001"), rounding=ROUND_CEILING)
     value = Decimal(rate) * (1 + Decimal(markup) / 100)
     if value >= 1:
         return value.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
     return value.quantize(Decimal("0.0001"), rounding=ROUND_CEILING)
 
 
-def raw_price(rate, quantity, markup):
+def raw_price(rate, quantity, markup, fixed=None):
     """Customer price in USD (rounded up to the cent) for `quantity` units at the list price, no minimum."""
-    return (per_1000(rate, markup) * quantity / 1000).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+    return (per_1000(rate, markup, fixed) * quantity / 1000).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
 
 
-def sell_price(rate, quantity, markup):
+def sell_price(rate, quantity, markup, fixed=None):
     """What the customer pays: the raw price, but never less than the minimum order total."""
-    return max(MIN_USD, raw_price(rate, quantity, markup)).quantize(Decimal("0.01"))
+    return max(MIN_USD, raw_price(rate, quantity, markup, fixed)).quantize(Decimal("0.01"))
 
 
-def line_price(rate, quantity, markup):
+def line_price(rate, quantity, markup, fixed=None):
     """Exact price of a line (not rounded to the cent). Carts add exact line prices and round the sum up once."""
-    return per_1000(rate, markup) * quantity / 1000
+    return per_1000(rate, markup, fixed) * quantity / 1000
 
 
 def cents_up(value):
     return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
 
 
-def min_quantity(rate, markup, service_min):
+def min_quantity(rate, markup, service_min, fixed=None):
     """Smallest quantity that reaches the minimum order total on its own (direct purchase), at least the provider's minimum."""
-    unit = per_1000(rate, markup) / 1000
+    unit = per_1000(rate, markup, fixed) / 1000
     if unit <= 0:
         return service_min
     return max(service_min, int((MIN_USD / unit).to_integral_value(rounding=ROUND_CEILING)))
@@ -202,8 +208,24 @@ def add_service(db, service_id, label=None):
     if info is None:
         raise ValueError("the provider has no service with this id")
     with db:
-        db.execute("INSERT OR REPLACE INTO boost_services VALUES (?, ?)", (int(service_id), (label or info["name"])[:80]))
+        db.execute("INSERT INTO boost_services (service_id, label) VALUES (?, ?) ON CONFLICT(service_id) DO UPDATE SET label=excluded.label",
+                   (int(service_id), (label or info["name"])[:80]))
     return info
+
+
+def set_price(db, service_id, usd_per_1000):
+    """Sell one service at a fixed price per 1000 instead of rate plus markup. Refused below the provider's price. '-' clears it."""
+    if str(usd_per_1000).strip() == "-":
+        with db:
+            return db.execute("UPDATE boost_services SET price=NULL WHERE service_id=?", (int(service_id),)).rowcount == 1
+    value = Decimal(str(usd_per_1000))
+    info = provider_services().get(int(service_id))
+    if not value.is_finite() or value <= 0 or value > 100000:
+        raise ValueError("the price must be a positive number of dollars per 1000")
+    if info is not None and value < info["rate"]:
+        raise ValueError(f"${money(value)} is below the provider's price of ${money(info['rate'])} per 1000")
+    with db:
+        return db.execute("UPDATE boost_services SET price=? WHERE service_id=?", (str(value), int(service_id))).rowcount == 1
 
 
 LIVE_RE = re.compile(r"\blive\b", re.I)
@@ -231,7 +253,7 @@ def import_services(db, lines):
             if needs_live(live[int(ident)]):
                 problems.append(f"line {number}: service {int(ident)} needs the account or stream to be live, not added")
                 continue
-            db.execute("INSERT OR REPLACE INTO boost_services VALUES (?, ?)",
+            db.execute("INSERT INTO boost_services (service_id, label) VALUES (?, ?) ON CONFLICT(service_id) DO UPDATE SET label=excluded.label",
                        (int(ident), (label.strip() or live[int(ident)]["name"])[:80]))
             added += 1
     return added, problems
@@ -248,13 +270,16 @@ def catalogue(db):
     markup = get_markup(db)
     live = provider_services()
     out = []
-    for service_id, label in db.execute("SELECT service_id, label FROM boost_services ORDER BY service_id"):
+    for service_id, label, fixed in db.execute("SELECT service_id, label, price FROM boost_services ORDER BY service_id"):
         info = live.get(service_id)
+        if fixed is not None and info is not None and Decimal(fixed) < info["rate"]:
+            fixed = None  # the provider raised its price above the fixed price: fall back to rate plus markup, never sell below cost
         if info and not needs_live(info):
             out.append({"id": service_id, "label": label, "category": info["category"], "rate": info["rate"], "min": info["min"], "max": min(info["max"], MAX_QTY),
-                        "per_1000": None if markup is None else per_1000(info["rate"], markup),
+                        "per_1000": None if markup is None else per_1000(info["rate"], markup, fixed),
+                        "fixed": fixed,
                         "min_order": info["min"],
-                        "direct_min": info["min"] if markup is None else min_quantity(info["rate"], markup, info["min"]),
+                        "direct_min": info["min"] if markup is None else min_quantity(info["rate"], markup, info["min"], fixed),
                         "markup": markup})
     return out
 
@@ -410,7 +435,7 @@ def create_order(db, service_id, link, quantity, crypto, invoice=None, now=None)
     provider rate and the markup; nothing the browser sends can change it. The row exists before the invoice."""
     entries, markup = _prepare(db, crypto)
     entry, link = check_line(entries, service_id, link, quantity)
-    usd = cents_up(line_price(entry["rate"], quantity, markup))
+    usd = cents_up(line_price(entry["rate"], quantity, markup, entry["fixed"]))
     if usd < MIN_USD:
         raise ValueError(f"This order is ${money(usd)}, the smallest direct purchase is ${money(MIN_USD)}. "
                          "Add it to the cart and combine it with other items.")
@@ -447,7 +472,7 @@ def create_group(db, lines, crypto, invoice=None, now=None):
     checked, total, cost = [], Decimal(0), Decimal(0)
     for service_id, link, quantity in lines:
         entry, clean = check_line(entries, service_id, link, quantity)
-        exact = line_price(entry["rate"], quantity, markup)
+        exact = line_price(entry["rate"], quantity, markup, entry["fixed"])
         line_cost = Decimal(entry["rate"]) * quantity / 1000
         checked.append((entry, clean, quantity, exact, line_cost))
         total += exact
@@ -690,7 +715,7 @@ def cart_summary(db, token):
             "SELECT id, service_id, link, quantity FROM boost_cart_lines WHERE cart_token=? ORDER BY id", (token,)):
         entry = _entry_for(entries, service_id)
         valid = entry is not None and entry["min_order"] <= quantity <= entry["max"]
-        price = line_price(entry["rate"], quantity, markup) if valid else None
+        price = line_price(entry["rate"], quantity, markup, entry["fixed"]) if valid else None
         if valid:
             total += price
         else:
