@@ -207,7 +207,7 @@ class AdminAndPageTests(BoostCase):
         self.assertIn("Set /boost markup", self.say("/boost add 1 TikTok followers"))
         self.assertIn("Markup set to 25", self.say("/boost markup 25"))
         self.assertIn("Shop is open", self.say("/boost"))
-        self.assertIn("$1.13 per 1000", self.say("/boost"))
+        self.assertIn("$1.125 per 1000", self.say("/boost"))
         self.assertIn("Not done", self.say("/boost markup -5"))
         self.assertIn("Removed", self.say("/boost remove 1"))
         before = len(self.sent)
@@ -346,3 +346,31 @@ class TierGroupingTests(BoostCase):
             page = web.boost_landing().decode()
         self.assertEqual(page.count('<optgroup label="TikTok Views">'), 1)
         self.assertLess(page.index("TikTok Views · Premium"), page.index("TikTok Views · Basic"))  # cheapest first: id 2 (0.10) before id 1 (0.90)
+
+
+class MinimumTests(BoostCase):
+    def test_the_minimum_total_does_not_distort_the_per_1000_price(self):
+        self.open_shop("100")
+        boost.import_services(self.db, ["1|Followers", "2|Views"])  # id 2: 0.10 per 1000 -> 0.20 with 100 %
+        by_id = {e["id"]: e for e in boost.catalogue(self.db)}
+        self.assertEqual(by_id[2]["per_1000"], Decimal("0.2"))
+        self.assertEqual(boost.money(by_id[2]["per_1000"]), "0.2")
+        self.assertEqual(by_id[2]["min_order"], 5000)  # 5000 x 0.0002 = $1
+        self.assertEqual(by_id[1]["min_order"], 556)   # 0.0018 per unit: 556 units reach $1
+        self.assertEqual(boost.sell_price("0.10", 5000, "100"), Decimal("1.00"))
+
+    def test_orders_below_the_minimum_are_refused_instead_of_overcharged(self):
+        self.open_shop("100")
+        boost.import_services(self.db, ["2|Views"])
+        with self.assertRaises(ValueError) as caught:
+            boost.create_order(self.db, 2, "https://x.example/a", 1000, self.coin, invoice=self.invoice)
+        self.assertIn("5000", str(caught.exception))
+        self.assertEqual(self.invoices, [])
+        order = boost.create_order(self.db, 2, "https://x.example/a", 5000, self.coin, invoice=self.invoice)
+        self.assertEqual(order["usd"], "1.00")
+
+    def test_the_minimum_can_be_set_lower(self):
+        self.open_shop("100")
+        boost.import_services(self.db, ["2|Views"])
+        with mock.patch.object(boost, "MIN_USD", Decimal("0.5")):
+            self.assertEqual({e["id"]: e for e in boost.catalogue(self.db)}[2]["min_order"], 2500)

@@ -661,7 +661,7 @@ def boost_landing(error=""):
         groups = {}
         for s in sorted(services, key=lambda s: (group_of(s), s["rate"])):
             groups.setdefault(group_of(s), []).append(
-                f'<option value="{s["id"]}">{html.escape(s["label"])} (${s["per_1000"]} per 1000, {s["min"]} to {s["max"]})</option>')
+                f'<option value="{s["id"]}">{html.escape(s["label"])} (${boost.money(s["per_1000"])} per 1000, {s["min_order"]} to {s["max"]})</option>')
         options = "".join(f'<optgroup label="{html.escape(name)}">{"".join(items)}</optgroup>' for name, items in groups.items())
         tiles = "".join(
             f'<label class="coin"><input type="radio" name="coin" value="{c}"{" checked" if i == 0 else ""}>{coin_badge(c)}'
@@ -674,7 +674,7 @@ def boost_landing(error=""):
                 f'<fieldset><legend>Pay with</legend><div class="coins">{tiles}</div></fieldset>'
                 '<div class="checkout-bar"><p class="summary"><span>You see the total on the next page. Nothing is charged until you send the payment.</span></p>'
                 '<button class="cta" type="submit">Continue to payment</button></div>'
-                '<p class="fine">The profile or post must be public. We cannot change a link after the order has started.</p></form>')
+                f'<p class="fine">The profile or post must be public. We cannot change a link after the order has started. The smallest order total is ${boost.money(boost.MIN_USD)}, which sets the smallest quantity for cheap services.</p></form>')
     steps = "".join(f'<li><span class="step-icon">{icon(ic)}</span><div><span class="step-n">Step {i}</span>'
                     f'<h3>{html.escape(t)}</h3><p>{html.escape(d)}</p></div></li>' for i, (ic, t, d) in enumerate(BOOST_STEPS, 1))
     faq = [("Is it safe for my account?", "We never ask for a password. We only need a public link. Platforms can remove or drop "
