@@ -712,7 +712,7 @@ def notify_commissions(db):
 
 BOOST_USAGE = ("/boost: shop status\n/boost services [search]: list provider services\n/boost add <service id> [label]\n"
                "/boost remove <service id>\n/boost markup <percent>: your margin on the provider price\n"
-               "/boost lowbalance <usd>: warn me below this free balance\n/boost describe <product slug> <text> (- clears it; slug like tiktok-followers)\n/boost retry <order id> · /boost close <order id>")
+               "/boost price <service id> <usd per 1000> (- clears it): fixed price instead of the markup\n/boost lowbalance <usd>: warn me below this free balance\n/boost describe <product slug> <text> (- clears it; slug like tiktok-followers)\n/boost retry <order id> · /boost close <order id>")
 
 
 def boost_admin(db, args):
@@ -726,7 +726,7 @@ def boost_admin(db, args):
                 funds, committed, free = boost.free_balance(db)
                 lines.append(f"Provider balance: ${boost.money(funds)} · needed for open orders: ${boost.money(committed)} · free: ${boost.money(free)}"
                              f" · warning below ${boost.money(boost.get_low_balance(db))}")
-                lines += [f"{s['id']}: {s['label']} · ${boost.money(s['per_1000'])} per 1000 · {s['min_order']}-{s['max']}" if s["per_1000"] is not None
+                lines += [f"{s['id']}: {s['label']} · ${boost.money(s['per_1000'])} per 1000{' (fixed)' if s['fixed'] is not None else ''} · {s['min_order']}-{s['max']}" if s["per_1000"] is not None
                           else f"{s['id']}: {s['label']}" for s in boost.catalogue(db)]
             except boost.ProviderError as exc:
                 lines.append(f"Provider not reachable: {exc}")
@@ -747,6 +747,11 @@ def boost_admin(db, args):
         if command == "markup" and len(rest) == 1:
             boost.set_markup(db, rest[0])
             return f"Markup set to {boost.get_markup(db)}%."
+        if command == "price" and len(rest) == 2 and rest[0].isdigit():
+            changed = boost.set_price(db, int(rest[0]), rest[1])
+            if not changed:
+                return "That service is not in the list."
+            return "Fixed price removed, rate plus markup applies again." if rest[1] == "-" else f"{rest[0]} is now sold at ${boost.money(rest[1])} per 1000."
         if command == "lowbalance" and len(rest) == 1:
             boost.set_low_balance(db, rest[0])
             return f"You will be warned when the free balance drops below ${boost.money(boost.get_low_balance(db))}."

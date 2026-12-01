@@ -802,8 +802,8 @@ def boost_product_page(slug, error="", chosen=None):
     tiers = ""
     for i in items:
         steps = [q for q in (1000, 5000, 10000, 50000) if i["min_order"] <= q <= i["max"]
-                 and boost.cents_up(boost.line_price(i["rate"], q, i["markup"])) >= boost.MIN_USD]
-        ladder = ('<span class="tier-ladder">' + " · ".join(f'{q:,} = ${boost.money(boost.cents_up(boost.line_price(i["rate"], q, i["markup"])))}' for q in steps[:3]) + '</span>') if steps else ""
+                 and boost.cents_up(boost.line_price(i["rate"], q, i["markup"], i["fixed"])) >= boost.MIN_USD]
+        ladder = ('<span class="tier-ladder">' + " · ".join(f'{q:,} = ${boost.money(boost.cents_up(boost.line_price(i["rate"], q, i["markup"], i["fixed"])))}' for q in steps[:3]) + '</span>') if steps else ""
         tiers += (f'<label class="tier"><input type="radio" name="service" value="{i["id"]}"{" checked" if i["id"] == default else ""}>'
                   f'<span class="tier-top"><span class="tier-name">{html.escape(i["tier"])}</span>'
                   f'<span class="tier-price">${boost.money(i["per_1000"])} <small>per 1000</small></span></span>'

@@ -404,7 +404,7 @@ class RoundingAndLiveTests(BoostCase):
             added, problems = boost.import_services(self.db, ["3|Live one", "4|Lifetime one", "1|Followers"])
             self.assertEqual(added, 2)
             self.assertIn("needs the account or stream to be live", problems[0])
-            self.db.execute("INSERT OR REPLACE INTO boost_services VALUES (3, 'Sneaked in')")
+            self.db.execute("INSERT OR REPLACE INTO boost_services (service_id, label) VALUES (3, 'Sneaked in')")
             self.assertEqual({e["id"] for e in boost.catalogue(self.db)}, {1, 4})
 
 
@@ -835,3 +835,58 @@ class BalanceBotTests(BoostCase):
         bot.notify_boost(self.db)
         warnings = [t for c, t in self.sent if "balance is low" in t]
         self.assertEqual(len(warnings), 1)
+
+
+class FixedPriceTests(BoostCase):
+    def setUp(self):
+        super().setUp()
+        boost.import_services(self.db, ["1|TikTok Followers · Basic"])  # 0.90 per 1000 at the provider
+        boost.set_markup(self.db, "100")
+
+    def test_a_fixed_price_replaces_the_markup_for_one_service_only(self):
+        boost.import_services(self.db, ["2|TikTok Views · Basic"])
+        self.assertTrue(boost.set_price(self.db, 1, "1.5"))
+        by_id = {e["id"]: e for e in boost.catalogue(self.db)}
+        self.assertEqual(by_id[1]["per_1000"], Decimal("1.5"))      # fixed
+        self.assertEqual(by_id[2]["per_1000"], Decimal("0.2"))      # still rate plus 100 %
+        order = self.order(1000)
+        self.assertEqual(order["usd"], "1.50")
+
+    def test_a_fixed_price_below_the_provider_price_is_refused(self):
+        for text in ("0.89", "0", "-1", "abc", "NaN"):
+            with self.assertRaises((ValueError, ArithmeticError), msg=text):
+                boost.set_price(self.db, 1, text)
+        self.assertTrue(boost.set_price(self.db, 1, "0.90"))        # at cost is allowed, below is not
+
+    def test_the_price_survives_a_new_import_and_can_be_cleared(self):
+        boost.set_price(self.db, 1, "1.2")
+        boost.import_services(self.db, ["1|TikTok Followers · Renamed"])
+        self.assertEqual(boost.catalogue(self.db)[0]["per_1000"], Decimal("1.2"))
+        self.assertTrue(boost.set_price(self.db, 1, "-"))
+        self.assertEqual(boost.catalogue(self.db)[0]["per_1000"], Decimal("1.80"))
+
+    def test_when_the_provider_raises_its_price_above_the_fixed_price_the_markup_applies_again(self):
+        boost.set_price(self.db, 1, "1.0")
+        boost._cache.update(at=0.0, services={})
+        SERVICES[0]["rate"] = "1.20"
+        try:
+            self.assertEqual(boost.catalogue(self.db)[0]["per_1000"], Decimal("2.40"))   # never sold below cost
+        finally:
+            SERVICES[0]["rate"] = "0.90"
+
+    def test_the_admin_sets_the_price_in_the_bot(self):
+        sent = []
+        with mock.patch.object(bot, "send", lambda chat, text, markup=None: sent.append(text)):
+            for ddl in ("support_pending (user_id INTEGER PRIMARY KEY)", "admin_post_mode (user_id INTEGER PRIMARY KEY)",
+                        "support_messages (message_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL)"):
+                self.db.execute("CREATE TABLE IF NOT EXISTS " + ddl)
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+            self.db.commit()
+            def say(text):
+                bot.handle({"message": {"chat": {"type": "private"}, "from": {"id": 999}, "message_id": 1, "text": text}}, self.db)
+                return sent[-1]
+            self.assertIn("now sold at $1.20 per 1000", say("/boost price 1 1.2"))
+            self.assertIn("(fixed)", say("/boost"))
+            self.assertIn("below the provider's price", say("/boost price 1 0.5"))
+            self.assertIn("removed", say("/boost price 1 -"))
+            self.assertIn("not in the list", say("/boost price 99 1"))
