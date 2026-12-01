@@ -207,7 +207,7 @@ class AdminAndPageTests(BoostCase):
         self.assertIn("Set /boost markup", self.say("/boost add 1 TikTok followers"))
         self.assertIn("Markup set to 25", self.say("/boost markup 25"))
         self.assertIn("Shop is open", self.say("/boost"))
-        self.assertIn("$1.125 per 1000", self.say("/boost"))
+        self.assertIn("$1.12 per 1000", self.say("/boost"))
         self.assertIn("Not done", self.say("/boost markup -5"))
         self.assertIn("Removed", self.say("/boost remove 1"))
         before = len(self.sent)
@@ -418,3 +418,26 @@ class StorefrontTests(BoostCase):
         self.assertNotIn("Adds followers to a public profile", page)
         boost.set_description(db, "tiktok-followers", "-")
         self.assertIn("Adds followers to a public profile", self.web.boost_product_page("tiktok-followers").decode())
+
+
+class RoundingAndLiveTests(BoostCase):
+    def test_list_price_rounds_down_from_one_dollar_and_up_below(self):
+        self.assertEqual(boost.per_1000("0.7157", "100"), Decimal("1.43"))     # 1.4314 -> 1.43
+        self.assertEqual(boost.per_1000("1.999", "0"), Decimal("1.99"))        # never rounded up above $1
+        self.assertEqual(boost.per_1000("0.0273", "100"), Decimal("0.0546"))   # below $1 the decimals stay
+        self.assertEqual(boost.per_1000("0.013125", "100"), Decimal("0.0263"))  # 0.02625 -> up
+        self.assertEqual(boost.sell_price("0.7157", 1000, "100"), Decimal("1.43"))  # shown = charged
+        self.assertEqual(boost.sell_price("0.7157", 10000, "100"), Decimal("14.30"))
+
+    def test_services_that_need_to_be_live_are_not_sold(self):
+        S = boost.provider_services()
+        original = dict(S)
+        S[3] = {"name": "TikTok Views [Account must be LIVE]", "category": "TikTok", "rate": Decimal("1"), "min": 10, "max": 1000, "type": "Default", "refill": False}
+        S[4] = {"name": "TikTok Lifetime Views", "category": "TikTok", "rate": Decimal("1"), "min": 10, "max": 1000, "type": "Default", "refill": False}
+        boost.set_markup(self.db, "0")
+        with mock.patch.object(boost, "provider_services", lambda force=False: S):
+            added, problems = boost.import_services(self.db, ["3|Live one", "4|Lifetime one", "1|Followers"])
+            self.assertEqual(added, 2)
+            self.assertIn("needs the account or stream to be live", problems[0])
+            self.db.execute("INSERT OR REPLACE INTO boost_services VALUES (3, 'Sneaked in')")
+            self.assertEqual({e["id"] for e in boost.catalogue(self.db)}, {1, 4})

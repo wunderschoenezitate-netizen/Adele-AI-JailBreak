@@ -183,15 +183,61 @@ def icon(name, cls="icon"):
             f'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{_ICON_PATHS[name]}</svg>')
 
 
+_W = 'fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"'
+# Simplified own drawings of the coin symbols (32x32, white on the coin colour).
+COIN_GLYPHS = {
+    "BTC": f'<path {_W} d="M12.5 9.5h5a3 3 0 0 1 0 6h-5m0 0h5.8a3.2 3.2 0 0 1 0 6.5H12.5V9.5M14.5 7v2.5M17.5 7v2.5M14.5 22v2.5M17.5 22v2.5"/>',
+    "LTC": f'<path {_W} d="M14.5 8.5l-2.4 11.2M10.6 18.4l9-3.2M12.1 19.7H21"/>',
+    "ETH": '<path fill="#fff" d="M16 6l-6 10 6 3.7 6-3.7z" opacity=".95"/><path fill="#fff" d="M16 21l-6-3.7 6 8.7 6-8.7z" opacity=".8"/>',
+    "SOL": '<path fill="#fff" d="M11.2 9h12.2l-2.6 2.8H8.6zM8.6 14.6h12.2l2.6 2.8H11.2zM11.2 20.2h12.2l-2.6 2.8H8.6z"/>',
+    "USDT": f'<path {_W} d="M10.5 10h11M16 10v12.5"/><ellipse {_W} cx="16" cy="15.2" rx="6.6" ry="2"/>',
+}
+COIN_GLYPHS["ETH-USDT"] = COIN_GLYPHS["SOLANA-USDT"] = COIN_GLYPHS["USDT"]
+COIN_CHAIN = {"ETH-USDT": ("#627eea", COIN_GLYPHS["ETH"]), "SOLANA-USDT": ("#9945ff", COIN_GLYPHS["SOL"])}
+
+
 def coin_badge(coin):
     if coin == "STARS":
         return ('<svg class="coin-badge" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><circle cx="16" cy="16" r="15" fill="#f2c35b"/>'
                 '<path d="M16 6.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5-5.9-3.2-5.9 3.2 1.2-6.5-4.8-4.6 6.6-.9z" fill="#1a1206"/></svg>')
     text, color, _, _ = COIN_META.get(coin, (coin[:4], "#6b6470", coin, None))
-    size = "7" if len(text) > 3 else "8.5"
+    glyph = COIN_GLYPHS.get(coin)
+    if glyph is None:
+        glyph = (f'<text x="16" y="19.2" text-anchor="middle" font-family="Archivo,sans-serif" font-weight="800" '
+                 f'font-size="{"7" if len(text) > 3 else "8.5"}" fill="#fff">{html.escape(text)}</text>')
+    fill = color
+    chain = ""
+    if coin in COIN_CHAIN:
+        chain_color, chain_glyph = COIN_CHAIN[coin]
+        chain = (f'<circle cx="25" cy="25" r="6.2" fill="{chain_color}" stroke="#16131b" stroke-width="1.6"/>'
+                 f'<g transform="translate(25 25) scale(.3) translate(-16 -16)">{chain_glyph}</g>')
     return (f'<svg class="coin-badge" viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
-            f'<circle cx="16" cy="16" r="15" fill="{color}"/><text x="16" y="19.2" text-anchor="middle" '
-            f'font-family="Archivo,sans-serif" font-weight="800" font-size="{size}" fill="#fff">{html.escape(text)}</text></svg>')
+            f'<circle cx="16" cy="16" r="15" fill="{fill}"/>{glyph}{chain}</svg>')
+
+
+# Service icons: generic own drawings (24x24, stroke) for platforms and kinds, not the platforms' logos.
+_S = 'fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"'
+PLATFORM_ICONS = {
+    "TikTok": f'<path {_S} d="M14.5 4.5v10.7a3.6 3.6 0 1 1-3.6-3.6M14.5 4.5c.3 2.2 1.9 3.9 4.1 4.1"/>',
+    "Instagram": f'<rect {_S} x="4" y="4" width="16" height="16" rx="4.6"/><circle {_S} cx="12" cy="12" r="3.6"/><circle cx="16.8" cy="7.3" r="1.1" fill="currentColor"/>',
+    "YouTube": f'<rect {_S} x="3" y="6" width="18" height="12" rx="4"/><path d="M10.3 9.6v4.8l4.2-2.4z" fill="currentColor"/>',
+    "Telegram": f'<path {_S} d="M20.5 4.2L3.6 10.7l5.2 1.9 1.9 5.3 2.8-3.1 4.4 3.2zM8.8 12.6l7.2-4.4-5.3 6.2"/>',
+}
+KIND_ICONS = {
+    "followers": f'<circle {_S} cx="10" cy="8.5" r="3.4"/><path {_S} d="M3.8 19.5c.4-3.4 3-5.4 6.2-5.4s5.8 2 6.2 5.4M18 8v5M15.5 10.5h5"/>',
+    "subscribers": f'<circle {_S} cx="10" cy="8.5" r="3.4"/><path {_S} d="M3.8 19.5c.4-3.4 3-5.4 6.2-5.4s5.8 2 6.2 5.4M15.6 11.4l1.8 1.8 3.2-3.4"/>',
+    "members": f'<circle {_S} cx="9" cy="8.8" r="3"/><circle {_S} cx="16.6" cy="9.6" r="2.4"/><path {_S} d="M3.4 19c.4-3.2 2.6-5 5.6-5s5.2 1.8 5.6 5M15.2 14.4c2.6-.4 5 .8 5.6 4.2"/>',
+    "likes": f'<path {_S} d="M12 19.6l-6.8-6.9a4.1 4.1 0 0 1 5.8-5.8l1 1 1-1a4.1 4.1 0 0 1 5.8 5.8z"/>',
+    "views": f'<path {_S} d="M2.8 12S6 5.8 12 5.8 21.2 12 21.2 12 18 18.2 12 18.2 2.8 12 2.8 12z"/><circle {_S} cx="12" cy="12" r="2.9"/>',
+    "post views": f'<path {_S} d="M2.8 12S6 5.8 12 5.8 21.2 12 21.2 12 18 18.2 12 18.2 2.8 12 2.8 12z"/><circle {_S} cx="12" cy="12" r="2.9"/>',
+}
+
+
+def svc_icon(kind, name, cls="svc"):
+    paths = (PLATFORM_ICONS if kind == "platform" else KIND_ICONS).get(name.lower() if kind != "platform" else name)
+    if paths is None:
+        return ""
+    return f'<svg class="{cls}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">{paths}</svg>'
 
 
 CSS = """
@@ -638,7 +684,10 @@ border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);co
 .p-card{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--bg-2);color:var(--text);text-decoration:none;transition:border-color .2s,transform .2s}
 .p-card:hover,.p-card:focus-visible{border-color:var(--gold);transform:translateY(-2px)}
 .p-art{position:relative;display:flex;flex-direction:column;justify-content:flex-end;gap:.2rem;min-height:9rem;padding:1.1rem}
-.p-art b{font:700 2.4rem/1 var(--display);letter-spacing:.02em}.p-art em{font:500 1rem/1.2 var(--display);font-style:normal;color:#ffffffcc}
+.p-art b{font:700 2.4rem/1 var(--display);letter-spacing:.02em}.p-art em{display:flex;align-items:center;gap:.45rem;font:500 1rem/1.2 var(--display);font-style:normal;color:#ffffffcc}
+.p-art{overflow:hidden}.p-orb{position:absolute;right:-2.2rem;top:-2.2rem;width:9rem;height:9rem;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffffff2e,#ffffff08 60%,transparent 70%);pointer-events:none}
+.p-glyph{width:3.1rem;height:3.1rem;color:#fff;filter:drop-shadow(0 4px 14px #00000066)}.p-kind-icon{width:1.15rem;height:1.15rem;color:#ffffffd9}
+.p-hero .p-glyph{width:4.2rem;height:4.2rem}
 .p-badge{position:absolute;top:.8rem;right:.8rem;padding:.25rem .65rem;border:1px solid #ffffff44;border-radius:999px;background:#00000066;font-size:.78rem}
 .p-body{display:grid;gap:.9rem;padding:1rem 1.1rem 1.1rem}.p-body h3{margin:0;font:600 1.05rem/1.25 var(--display)}
 .p-foot{display:flex;align-items:end;justify-content:space-between;gap:1rem}
@@ -667,8 +716,10 @@ PLATFORM_ART = {"TikTok": ("TT", "linear-gradient(135deg,#1b0f33,#0b3d4a)"), "In
 
 def _art(product, badge=""):
     letters, background = PLATFORM_ART.get(product["platform"], ("··", "linear-gradient(135deg,#222,#111)"))
-    return (f'<div class="p-art" style="background:{background}">{badge}<b>{letters}</b>'
-            f'<em>{html.escape(product["kind"] or product["name"])}</em></div>')
+    big = svc_icon("platform", product["platform"], "p-glyph")
+    kind = svc_icon("kind", product["kind"], "p-kind-icon")
+    return (f'<div class="p-art" style="background:{background}">{badge}<span class="p-orb" aria-hidden="true"></span>'
+            f'{big or f"<b>{letters}</b>"}<em>{kind}{html.escape(product["kind"] or product["name"])}</em></div>')
 
 
 def _boost_products():
