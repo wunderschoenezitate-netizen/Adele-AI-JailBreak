@@ -52,10 +52,15 @@ def recent(db, n=10, reveal=False):
         out.append(f"{when(created)}  {oid}  {channel:8} {status:8} {coin:12} €{eur:>3}  tg={tg or '-'} dc={dc or '-'}"
                    f"  informed={'yes' if notified else 'no'}  key={mask(key, reveal)}")
     out.append("== Boost orders ==")
-    for created, oid, status, label, qty, usd, coin, provider in query(
-            db, "SELECT created, order_id, status, label, quantity, usd, crypto, provider_order FROM boost_orders"
+    for created, oid, status, label, qty, usd, coin, provider, group in query(
+            db, "SELECT created, order_id, status, label, quantity, usd, crypto, provider_order, group_id FROM boost_orders"
                 " ORDER BY created DESC LIMIT ?", (n,)):
-        out.append(f"{when(created)}  {oid}  {status:12} {label[:30]} x{qty}  ${usd}  {coin}  provider order={provider or '-'}")
+        out.append(f"{when(created)}  {oid}  {status:12} {label[:30]} x{qty}  ${usd}  {coin}  provider order={provider or '-'}"
+                   + (f"  cart={group}" if group else ""))
+    out.append("== Boost cart payments ==")
+    for created, gid, status, usd, coin in query(
+            db, "SELECT created, group_id, status, usd, crypto FROM boost_groups ORDER BY created DESC LIMIT ?", (n,)):
+        out.append(f"{when(created)}  {gid}  {status:8} ${usd}  {coin}")
     out.append("== Old Discord Litecoin route (ltc_orders) ==")
     for created, oid, dc, status, eur, key in query(
             db, "SELECT created, order_id, discord_user, status, eur, key FROM ltc_orders ORDER BY created DESC LIMIT ?", (n,)):
@@ -87,9 +92,14 @@ def find(db, text, reveal=False):
                    (like, like, text.upper(), number, number)):
         out.append(f"[order] {when(r[0])}  {r[1]}  {r[2]} {r[3]}  {r[4]}  €{r[5]}  send {r[7]} to {r[6]}  tg={r[8] or '-'} dc={r[9] or '-'}"
                    f"  informed={'yes' if r[10] else 'no'}  key={mask(r[11], reveal)}")
-    for r in query(db, "SELECT created, order_id, status, label, quantity, usd, crypto, address, provider_order, link FROM boost_orders"
-                       " WHERE order_id LIKE ? OR address LIKE ? OR link LIKE ? OR provider_order = ?", (like, like, like, number)):
-        out.append(f"[boost] {when(r[0])}  {r[1]}  {r[2]}  {r[3]} x{r[4]}  ${r[5]}  {r[6]}  address={r[7] or '-'}  provider order={r[8] or '-'}  {r[9]}")
+    for r in query(db, "SELECT created, order_id, status, label, quantity, usd, crypto, address, provider_order, link, group_id FROM boost_orders"
+                       " WHERE order_id LIKE ? OR address LIKE ? OR link LIKE ? OR provider_order = ? OR group_id LIKE ?",
+                   (like, like, like, number, like)):
+        out.append(f"[boost] {when(r[0])}  {r[1]}  {r[2]}  {r[3]} x{r[4]}  ${r[5]}  {r[6]}  address={r[7] or '-'}  provider order={r[8] or '-'}  {r[9]}"
+                   + (f"  cart={r[10]}" if r[10] else ""))
+    for r in query(db, "SELECT created, group_id, status, usd, crypto, address, amount_crypto FROM boost_groups"
+                       " WHERE group_id LIKE ? OR address LIKE ?", (like, like)):
+        out.append(f"[boost cart] {when(r[0])}  {r[1]}  {r[2]}  ${r[3]}  send {r[6]} {r[4]} to {r[5]}")
     for r in query(db, "SELECT created, order_id, status, eur, address, discord_user, key FROM ltc_orders"
                        " WHERE order_id LIKE ? OR address LIKE ? OR key = ? OR discord_user = ?", (like, like, text.upper(), number)):
         out.append(f"[old LTC] {when(r[0])}  {r[1]}  {r[2]}  €{r[3]}  {r[4]}  dc={r[5]}  key={mask(r[6], reveal)}")

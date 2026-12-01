@@ -66,6 +66,18 @@ def status_text(order):
     return "\n".join(lines)
 
 
+def group_text(grp, lines):
+    head = {"PENDING": "Waiting for your payment.", "PARTIAL": "Part of your payment arrived. Send the missing amount to the same address.",
+            "REVIEW": "Your payment needs a check. Write here and include the order number.", "FAILED": "The invoice could not be created.",
+            "CLOSED": "This order was handled by support.", "PAID": "Payment received."}.get(grp["status"], grp["status"])
+    out = [f"Order {grp['group_id']}", f"{len(lines)} item(s), ${grp['usd']}", head]
+    for line in lines:
+        state = ((line["provider_status"] or "Pending") + (f", {line['remains']} remaining" if line["remains"] else "")
+                 if line["status"] == "SUBMITTED" else STATUS_LINES.get(line["status"], line["status"]))
+        out.append(f"- {line['label']} x {line['quantity']}: {state}")
+    return "\n".join(out)
+
+
 def too_fast(user, now):
     stamps = [t for t in _recent.get(user, []) if now - t < 60]
     _recent[user] = stamps + [now]
@@ -96,8 +108,12 @@ def handle(update, db, send=send, now=None):
         send(user, f"Social media boosts. Order on {SITE} and pay in crypto.\n\nSend /status <order id> to see your order, "
                    "or write your question here and we will answer in this chat.")
     elif command == "/status":
-        order = boost.order(db, arg.strip().upper()) if boost.ORDER_ID_RE.fullmatch(arg.strip().upper()) else None
-        send(user, status_text(order) if order else "Send /status followed by your order number, like /status BO-0123456789ABCDEF.")
+        number = arg.strip().upper()
+        if boost.BG_RE.fullmatch(number) and boost.group(db, number):
+            send(user, group_text(boost.group(db, number), boost.group_lines(db, number)))
+        else:
+            order = boost.order(db, number) if boost.BO_RE.fullmatch(number) else None
+            send(user, status_text(order) if order else "Send /status followed by your order number, like /status BO-0123456789ABCDEF.")
     elif command.startswith("/"):
         send(user, "Send /status <order id>, or just write your question.")
     elif too_fast(user, now):

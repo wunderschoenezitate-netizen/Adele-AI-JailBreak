@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
@@ -27,17 +28,26 @@ log = logging.getLogger("boost")
 API_URL = os.environ.get("BOOST_API_URL", "https://bulkmedya.org/api/v2")
 API_KEY = os.environ.get("BOOST_API_KEY", "")
 FIAT = "USD"
-# Smallest order total. Crypto payments below about a dollar are mostly eaten by network fees; change it in bot.env.
-MIN_USD = Decimal(os.environ.get("BOOST_MIN_USD", "1"))
-ORDER_ID_RE = re.compile(r"BO-[0-9A-F]{16}")
+# Smallest payment: a single order must reach it to be bought directly, smaller items are combined in the cart.
+MIN_USD = Decimal(os.environ.get("BOOST_MIN_USD", "0.10"))
+ORDER_ID_RE = re.compile(r"(?:BO|BG)-[0-9A-F]{16}")
+BO_RE = re.compile(r"BO-[0-9A-F]{16}")
+BG_RE = re.compile(r"BG-[0-9A-F]{16}")
+QTY_RE = re.compile(r"[0-9]{1,9}")  # ASCII digits only: no signs, no decimals, no look-alike digits of other scripts
+MAX_LINES = 20
+MAX_QTY = 100_000_000  # no single line is larger, whatever limit the provider lists
+# Share of the price that must have arrived. Shkeeper itself marks an invoice paid at 95 %, which would be a 5 % discount.
+MIN_PAID_RATIO = Decimal(os.environ.get("BOOST_MIN_PAID_RATIO", "0.99"))
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32}")
 UA = "AdeleAIShop/1.0"
 MAX_RESPONSE = 40_000_000  # the full service list of a large panel is several megabytes
 TERMINAL = ("Completed", "Canceled", "Cancelled", "Partial", "Refunded")
 UNPAID = ("NEW", "PENDING", "PARTIAL", "REVIEW", "FAILED")
+GROUP_COLUMNS = ("group_id", "token", "usd", "cost", "crypto", "address", "amount_crypto", "status", "created", "expires",
+                 "paid_at")
 COLUMNS = ("order_id", "token", "service_id", "label", "link", "quantity", "usd", "cost", "crypto", "address",
            "amount_crypto", "status", "created", "expires", "paid_at", "provider_order", "provider_status", "remains",
-           "provider_error", "last_check", "alerted")
+           "provider_error", "last_check", "alerted", "group_id")
 
 
 class ProviderError(RuntimeError):
@@ -80,6 +90,9 @@ def provider_services(force=False):
                 "name": str(entry.get("name", ""))[:120], "category": str(entry.get("category", ""))[:80],
                 "rate": Decimal(str(entry["rate"])), "min": int(entry["min"]), "max": int(entry["max"]),
                 "type": str(entry.get("type", "")), "refill": bool(entry.get("refill"))}
+            info = services[int(entry["service"])]
+            if not (info["rate"].is_finite() and info["rate"] > 0 and 1 <= info["min"] <= info["max"]):
+                del services[int(entry["service"])]  # a free, negative or nonsensical service is never sold
         except (KeyError, TypeError, ValueError, InvalidOperation):
             continue
     _cache.update(at=now, services=services)
@@ -100,8 +113,23 @@ def init_db(db):
         link TEXT NOT NULL, quantity INTEGER NOT NULL, usd TEXT NOT NULL, cost TEXT NOT NULL, crypto TEXT NOT NULL,
         address TEXT, amount_crypto TEXT, status TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL,
         paid_at INTEGER, provider_order INTEGER, provider_status TEXT, remains TEXT, provider_error TEXT,
-        last_check INTEGER NOT NULL DEFAULT 0, alerted TEXT NOT NULL DEFAULT '', last_callback TEXT)""")
+        last_check INTEGER NOT NULL DEFAULT 0, alerted TEXT NOT NULL DEFAULT '', last_callback TEXT, group_id TEXT)""")
+    try:
+        db.execute("ALTER TABLE boost_orders ADD COLUMN group_id TEXT")
+    except sqlite3.OperationalError:
+        pass  # the column exists already
     db.execute("CREATE INDEX IF NOT EXISTS boost_orders_status ON boost_orders (status)")
+    db.execute("CREATE INDEX IF NOT EXISTS boost_orders_group ON boost_orders (group_id)")
+    # A cart is paid with one invoice (a group); every line of it becomes a boost_orders row that is placed on its own.
+    db.execute("""CREATE TABLE IF NOT EXISTS boost_groups (
+        group_id TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, usd TEXT NOT NULL, cost TEXT NOT NULL, crypto TEXT NOT NULL,
+        address TEXT, amount_crypto TEXT, status TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+        paid_at INTEGER, last_callback TEXT, alerted TEXT NOT NULL DEFAULT '')""")
+    db.execute("CREATE TABLE IF NOT EXISTS boost_carts (token TEXT PRIMARY KEY, created INTEGER NOT NULL, updated INTEGER NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS boost_cart_lines (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, cart_token TEXT NOT NULL, service_id INTEGER NOT NULL, link TEXT NOT NULL,
+        quantity INTEGER NOT NULL, created INTEGER NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS boost_cart_lines_cart ON boost_cart_lines (cart_token)")
 
 
 # ---- catalogue and prices ----------------------------------------------------------------------------------------
@@ -141,8 +169,17 @@ def sell_price(rate, quantity, markup):
     return max(MIN_USD, raw_price(rate, quantity, markup)).quantize(Decimal("0.01"))
 
 
+def line_price(rate, quantity, markup):
+    """Exact price of a line (not rounded to the cent). Carts add exact line prices and round the sum up once."""
+    return per_1000(rate, markup) * quantity / 1000
+
+
+def cents_up(value):
+    return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+
+
 def min_quantity(rate, markup, service_min):
-    """Smallest quantity that is allowed: the provider's minimum, or more when the minimum order total needs it."""
+    """Smallest quantity that reaches the minimum order total on its own (direct purchase), at least the provider's minimum."""
     unit = per_1000(rate, markup) / 1000
     if unit <= 0:
         return service_min
@@ -210,9 +247,10 @@ def catalogue(db):
     for service_id, label in db.execute("SELECT service_id, label FROM boost_services ORDER BY service_id"):
         info = live.get(service_id)
         if info and not needs_live(info):
-            out.append({"id": service_id, "label": label, "category": info["category"], "rate": info["rate"], "min": info["min"], "max": info["max"],
+            out.append({"id": service_id, "label": label, "category": info["category"], "rate": info["rate"], "min": info["min"], "max": min(info["max"], MAX_QTY),
                         "per_1000": None if markup is None else per_1000(info["rate"], markup),
-                        "min_order": info["min"] if markup is None else min_quantity(info["rate"], markup, info["min"]),
+                        "min_order": info["min"],
+                        "direct_min": info["min"] if markup is None else min_quantity(info["rate"], markup, info["min"]),
                         "markup": markup})
     return out
 
@@ -266,8 +304,8 @@ DEFAULT_TEXT = {
                    ["Use the link of the post or of the channel, as the plan says.",
                     "Delivery starts shortly after your payment is confirmed and is usually quick."]),
 }
-TIER_NOTE = ("Basic is the lowest price. Standard is the balanced choice. Premium is the supplier's higher quality tier, "
-             "usually with a longer refill period. The details of each plan come from the supplier's own description.")
+TIER_NOTE = ("Basic is the lowest price. Standard is the balanced choice. Premium is the higher quality tier, "
+             "usually with a longer refill period. What each plan includes is listed with the plan.")
 COMMON_NOTES = ["The profile or post must be public. We never ask for a password.",
                 "An order cannot be changed after it has started, so check the link first.",
                 "No refund after an order has started. If we cannot deliver, contact support with your order number."]
@@ -313,22 +351,22 @@ def set_description(db, slug, text):
 
 # ---- orders ------------------------------------------------------------------------------------------------------
 
-def create_order(db, service_id, link, quantity, crypto, invoice=None, now=None):
-    """Create a boost order and its Shkeeper invoice (in USD). The row exists before the invoice is requested."""
-    if crypto not in cfg.COINS:
-        raise ValueError("Please choose an available coin.")
-    reason = closed_reason(db)
-    if reason:
-        raise ValueError(reason)
+def _entry_for(entries, service_id):
+    return next((e for e in entries if e["id"] == service_id), None)
+
+
+def check_line(entries, service_id, link, quantity):
+    """Validate one line against the current catalogue. Returns (entry, cleaned link); raises ValueError for the customer."""
     link = validate_link(link)
-    entry = next((e for e in catalogue(db) if e["id"] == service_id), None)
+    entry = _entry_for(entries, service_id)
     if entry is None:
-        raise ValueError("Please choose a service from the list.")
-    if not entry["min"] <= quantity <= entry["max"]:
-        raise ValueError(f"Quantity for this service must be between {entry['min']} and {entry['max']}.")
-    if quantity < entry["min_order"]:
-        raise ValueError(f"The minimum for this service is {entry['min_order']} (the smallest order total is ${money(MIN_USD)}).")
-    cost = Decimal(entry["rate"]) * quantity / 1000
+        raise ValueError("Please choose a plan from the list.")
+    if not isinstance(quantity, int) or isinstance(quantity, bool) or not entry["min_order"] <= quantity <= entry["max"]:
+        raise ValueError(f"Quantity for this plan must be between {entry['min_order']} and {entry['max']}.")
+    return entry, link
+
+
+def _funds_cover(cost):
     try:
         funds = provider_balance()
     except ProviderError:
@@ -336,7 +374,28 @@ def create_order(db, service_id, link, quantity, crypto, invoice=None, now=None)
     if funds < cost:
         log.error("Provider balance %s is below the cost %s of a customer order", funds, cost)
         raise ValueError("This service is temporarily unavailable. Please try again later.")
-    usd = sell_price(entry["rate"], quantity, get_markup(db)).quantize(Decimal("0.01"))
+
+
+def _prepare(db, crypto):
+    if crypto not in cfg.COINS:
+        raise ValueError("Please choose an available coin.")
+    reason = closed_reason(db)
+    if reason:
+        raise ValueError(reason)
+    return catalogue(db), get_markup(db)
+
+
+def create_order(db, service_id, link, quantity, crypto, invoice=None, now=None):
+    """Buy one item directly: one order with its own Shkeeper invoice (in USD). The price is computed here from the
+    provider rate and the markup; nothing the browser sends can change it. The row exists before the invoice."""
+    entries, markup = _prepare(db, crypto)
+    entry, link = check_line(entries, service_id, link, quantity)
+    usd = cents_up(line_price(entry["rate"], quantity, markup))
+    if usd < MIN_USD:
+        raise ValueError(f"This order is ${money(usd)}, the smallest direct purchase is ${money(MIN_USD)}. "
+                         "Add it to the cart and combine it with other items.")
+    cost = Decimal(entry["rate"]) * quantity / 1000
+    _funds_cover(cost)
     if invoice is None:
         import shkeeper_api
         invoice = shkeeper_api.create_invoice
@@ -359,6 +418,56 @@ def create_order(db, service_id, link, quantity, crypto, invoice=None, now=None)
     return order(db, order_id)
 
 
+def create_group(db, lines, crypto, invoice=None, now=None):
+    """Pay several lines with one invoice. lines = [(service_id, link, quantity)]. The total is the sum of the exact line
+    prices rounded up once; it must reach the minimum payment. Returns the group."""
+    if not 1 <= len(lines) <= MAX_LINES:
+        raise ValueError(f"A cart holds between 1 and {MAX_LINES} items.")
+    entries, markup = _prepare(db, crypto)
+    checked, total, cost = [], Decimal(0), Decimal(0)
+    for service_id, link, quantity in lines:
+        entry, clean = check_line(entries, service_id, link, quantity)
+        exact = line_price(entry["rate"], quantity, markup)
+        line_cost = Decimal(entry["rate"]) * quantity / 1000
+        checked.append((entry, clean, quantity, exact, line_cost))
+        total += exact
+        cost += line_cost
+    usd = cents_up(total)
+    if usd < MIN_USD:
+        raise ValueError(f"The cart total is ${money(usd)}, the minimum is ${money(MIN_USD)}. Add more items to reach it.")
+    _funds_cover(cost)
+    if invoice is None:
+        import shkeeper_api
+        invoice = shkeeper_api.create_invoice
+    now = int(time.time()) if now is None else now
+    group_id = "BG-" + secrets.token_hex(8).upper()
+    with db:
+        db.execute("INSERT INTO boost_groups (group_id, token, usd, cost, crypto, status, created, expires)"
+                   " VALUES (?, ?, ?, ?, ?, 'NEW', ?, ?)",
+                   (group_id, secrets.token_urlsafe(24), str(usd), str(cost.quantize(Decimal("0.0001"))), crypto, now, now + cfg.ORDER_TTL))
+        for entry, clean, quantity, exact, line_cost in checked:
+            db.execute("INSERT INTO boost_orders (order_id, token, service_id, label, link, quantity, usd, cost, crypto,"
+                       " status, created, expires, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW', ?, ?, ?)",
+                       ("BO-" + secrets.token_hex(8).upper(), secrets.token_urlsafe(24), entry["id"], entry["label"], clean,
+                        quantity, str(cents_up4(exact)), str(line_cost.quantize(Decimal("0.0001"))), crypto, now, now + cfg.ORDER_TTL, group_id))
+    try:
+        address, amount = invoice(crypto, group_id, str(usd), FIAT)
+    except Exception:
+        with db:
+            db.execute("UPDATE boost_groups SET status='FAILED' WHERE group_id=? AND status='NEW'", (group_id,))
+            db.execute("UPDATE boost_orders SET status='FAILED' WHERE group_id=? AND status='NEW'", (group_id,))
+        raise
+    with db:
+        db.execute("UPDATE boost_groups SET address=?, amount_crypto=?, status='PENDING' WHERE group_id=? AND status='NEW'",
+                   (address, amount, group_id))
+        db.execute("UPDATE boost_orders SET status='PENDING' WHERE group_id=? AND status='NEW'", (group_id,))
+    return group(db, group_id)
+
+
+def cents_up4(value):
+    return Decimal(value).quantize(Decimal("0.0001"), rounding=ROUND_CEILING)
+
+
 def order(db, order_id):
     row = db.execute(f"SELECT {', '.join(COLUMNS)} FROM boost_orders WHERE order_id=?", (order_id,)).fetchone()
     return dict(zip(COLUMNS, row)) if row else None
@@ -367,46 +476,96 @@ def order(db, order_id):
 def order_by_token(db, token):
     if not TOKEN_RE.fullmatch(token or ""):
         return None
-    row = db.execute("SELECT order_id FROM boost_orders WHERE token=?", (token,)).fetchone()
+    row = db.execute("SELECT order_id FROM boost_orders WHERE token=? AND group_id IS NULL", (token,)).fetchone()
     return order(db, row[0]) if row else None
 
 
+def group(db, group_id):
+    row = db.execute(f"SELECT {', '.join(GROUP_COLUMNS)} FROM boost_groups WHERE group_id=?", (group_id,)).fetchone()
+    return dict(zip(GROUP_COLUMNS, row)) if row else None
+
+
+def group_by_token(db, token):
+    if not TOKEN_RE.fullmatch(token or ""):
+        return None
+    row = db.execute("SELECT group_id FROM boost_groups WHERE token=?", (token,)).fetchone()
+    return group(db, row[0]) if row else None
+
+
+def group_lines(db, group_id):
+    ids = [r[0] for r in db.execute("SELECT order_id FROM boost_orders WHERE group_id=? ORDER BY rowid", (group_id,))]
+    return [order(db, i) for i in ids]
+
+
+def _judge(payload, price):
+    """Decide what a verified Shkeeper callback means for an invoice of `price` USD: (verdict, message), where the verdict is
+    'paid', 'partial', 'review' or 'ignore'."""
+    status = payload.get("status")
+    if status == "unconfirmed":
+        return "ignore", "seen unconfirmed transaction"
+    if status not in ("PARTIAL", "PAID", "OVERPAID"):
+        return "ignore", f"ignored: status {status!r}"
+    try:
+        balance = Decimal(str(payload.get("balance_fiat")))
+    except InvalidOperation:
+        balance = None
+    if payload.get("fiat") != FIAT or balance is None or not balance.is_finite() or balance < 0:
+        return "review", "review: fiat or balance not usable"
+    if status == "PARTIAL" or payload.get("paid") is not True:
+        return "partial", f"partial: {balance} of {price} {FIAT}"
+    if balance < price * MIN_PAID_RATIO:
+        return "review", "review: paid status below the minimum share of the price"
+    return "paid", "paid"
+
+
 def apply_callback(db, payload, now=None):
-    """Apply a verified Shkeeper callback for a boost order. Returns a short outcome string for the log."""
+    """Apply a verified Shkeeper callback for a boost order (BO-) or a cart payment (BG-). Returns a short outcome string."""
     now = int(time.time()) if now is None else now
     external_id = payload.get("external_id") if isinstance(payload, dict) else None
     if not isinstance(external_id, str) or not ORDER_ID_RE.fullmatch(external_id):
         return "ignored: malformed external_id"
+    marks = ",".join("?" * len(UNPAID))
+    if BG_RE.fullmatch(external_id):
+        current = group(db, external_id)
+        if current is None:
+            return "ignored: unknown boost cart payment"
+        with db:
+            db.execute("UPDATE boost_groups SET last_callback=? WHERE group_id=?", (json.dumps(payload)[:4000], external_id))
+        verdict, message = _judge(payload, Decimal(current["usd"]))
+        if verdict == "ignore":
+            return message
+        if current["status"] not in UNPAID:
+            return "duplicate: already paid"
+        if verdict == "paid":
+            with db:
+                cur = db.execute(f"UPDATE boost_groups SET status='PAID', paid_at=? WHERE group_id=? AND status IN ({marks})",
+                                 (now, external_id, *UNPAID))
+                if cur.rowcount != 1:
+                    return "duplicate: already paid"
+                db.execute(f"UPDATE boost_orders SET status='PAID', paid_at=? WHERE group_id=? AND status IN ({marks})",
+                           (now, external_id, *UNPAID))
+            return "paid"
+        with db:
+            db.execute(f"UPDATE boost_groups SET status=? WHERE group_id=? AND status IN ({marks})",
+                       ("PARTIAL" if verdict == "partial" else "REVIEW", external_id, *UNPAID))
+        return message
     current = order(db, external_id)
     if current is None:
         return "ignored: unknown boost order"
     with db:
         db.execute("UPDATE boost_orders SET last_callback=? WHERE order_id=?", (json.dumps(payload)[:4000], external_id))
-    status = payload.get("status")
-    if status == "unconfirmed":
-        return "seen unconfirmed transaction"
-    if status not in ("PARTIAL", "PAID", "OVERPAID"):
-        return f"ignored: status {status!r}"
+    verdict, message = _judge(payload, Decimal(current["usd"]))
+    if verdict == "ignore":
+        return message
     if current["status"] not in UNPAID:
         return "duplicate: already paid"
-    try:
-        balance = Decimal(str(payload.get("balance_fiat")))
-    except InvalidOperation:
-        balance = None
-    price = Decimal(current["usd"])
-    if payload.get("fiat") != FIAT or balance is None or not balance.is_finite() or balance < 0:
-        _flag(db, external_id, "REVIEW")
-        return "review: fiat or balance not usable"
-    if status == "PARTIAL" or payload.get("paid") is not True:
-        _flag(db, external_id, "PARTIAL")
-        return f"partial: {balance} of {price} {FIAT}"
-    if balance < price * cfg.SHKEEPER_MIN_PAID_RATIO:
-        _flag(db, external_id, "REVIEW")
-        return "review: paid status below minimum ratio"
-    with db:
-        cur = db.execute(f"UPDATE boost_orders SET status='PAID', paid_at=? WHERE order_id=?"
-                         f" AND status IN ({','.join('?' * len(UNPAID))})", (now, external_id, *UNPAID))
-    return "paid" if cur.rowcount == 1 else "duplicate: already paid"
+    if verdict == "paid":
+        with db:
+            cur = db.execute(f"UPDATE boost_orders SET status='PAID', paid_at=? WHERE order_id=? AND status IN ({marks})",
+                             (now, external_id, *UNPAID))
+        return "paid" if cur.rowcount == 1 else "duplicate: already paid"
+    _flag(db, external_id, "PARTIAL" if verdict == "partial" else "REVIEW")
+    return message
 
 
 def _flag(db, order_id, status):
@@ -416,17 +575,34 @@ def _flag(db, order_id, status):
 
 
 def submit_pending(db, now=None):
-    """Place every paid order at the provider, once. A claim step makes sure two workers never order twice."""
+    """Place every paid order at the provider, once. A claim step makes sure two workers never order twice. Before it orders,
+    it checks that the provider's current price is still below what the customer paid; if not, the order is held for the admin."""
     now = int(time.time()) if now is None else now
     ids = [r[0] for r in db.execute("SELECT order_id FROM boost_orders WHERE status='PAID' ORDER BY paid_at LIMIT 20")]
+    if not ids:
+        return
+    try:
+        live = provider_services(force=True)
+    except ProviderError as exc:
+        log.warning("Boost orders wait: the provider list is not reachable (%s)", exc)
+        return
     for order_id in ids:
         with db:
             claimed = db.execute("UPDATE boost_orders SET status='SUBMITTING', last_check=? WHERE order_id=? AND status='PAID'",
                                  (now, order_id)).rowcount
         if not claimed:
             continue
-        service_id, link, quantity = db.execute(
-            "SELECT service_id, link, quantity FROM boost_orders WHERE order_id=?", (order_id,)).fetchone()
+        service_id, link, quantity, paid = db.execute(
+            "SELECT service_id, link, quantity, usd FROM boost_orders WHERE order_id=?", (order_id,)).fetchone()
+        info = live.get(service_id)
+        if info is None or Decimal(info["rate"]) * quantity / 1000 > Decimal(paid):
+            reason = ("the provider no longer lists this service" if info is None else
+                      f"the provider's price (${money(Decimal(info['rate']) * quantity / 1000)}) is above the sale price (${money(paid)})")
+            with db:
+                db.execute("UPDATE boost_orders SET status='SUBMIT_FAILED', provider_error=?, last_check=? WHERE order_id=?",
+                           (reason[:200], now, order_id))
+            log.warning("Boost order %s held: %s", order_id, reason)
+            continue
         try:
             number = int(_call("add", service=service_id, link=link, quantity=quantity)["order"])
         except ProviderUnreachable as exc:
@@ -442,6 +618,97 @@ def submit_pending(db, now=None):
             db.execute("UPDATE boost_orders SET status=?, provider_order=?, provider_error=?, last_check=? WHERE order_id=?",
                        (outcome[0], outcome[1], outcome[2], now, order_id))
         log.info("Boost order %s: %s", order_id, outcome[0])
+
+
+# ---- cart --------------------------------------------------------------------------------------------------------
+
+def cart_token_ok(token):
+    return bool(TOKEN_RE.fullmatch(token or ""))
+
+
+def cart_new(db, now=None):
+    now = int(time.time()) if now is None else now
+    token = secrets.token_urlsafe(24)
+    with db:
+        db.execute("INSERT INTO boost_carts VALUES (?, ?, ?)", (token, now, now))
+    return token
+
+
+def cart_add(db, token, service_id, link, quantity, now=None):
+    """Add a line. Nothing about the price is stored: it is computed from the live catalogue whenever the cart is shown."""
+    now = int(time.time()) if now is None else now
+    if not cart_token_ok(token) or db.execute("SELECT 1 FROM boost_carts WHERE token=?", (token,)).fetchone() is None:
+        raise ValueError("Your cart expired. Please add the item again.")
+    reason = closed_reason(db)
+    if reason:
+        raise ValueError(reason)
+    _, link = check_line(catalogue(db), service_id, link, quantity)
+    with db:
+        if db.execute("SELECT COUNT(*) FROM boost_cart_lines WHERE cart_token=?", (token,)).fetchone()[0] >= MAX_LINES:
+            raise ValueError(f"A cart holds at most {MAX_LINES} items.")
+        db.execute("INSERT INTO boost_cart_lines (cart_token, service_id, link, quantity, created) VALUES (?, ?, ?, ?, ?)",
+                   (token, service_id, link, quantity, now))
+        db.execute("UPDATE boost_carts SET updated=? WHERE token=?", (now, token))
+
+
+def cart_remove(db, token, line_id):
+    with db:
+        return db.execute("DELETE FROM boost_cart_lines WHERE id=? AND cart_token=?", (line_id, token)).rowcount == 1
+
+
+def cart_summary(db, token):
+    """{lines, total, enough, ok}: lines with their current exact price; `ok` is False when an item is not available any more."""
+    if not cart_token_ok(token):
+        return {"lines": [], "total": Decimal(0), "enough": False, "ok": False}
+    markup = get_markup(db)
+    try:
+        entries = catalogue(db) if markup is not None else []
+    except ProviderError:
+        entries = []
+    lines, total, ok = [], Decimal(0), True
+    for line_id, service_id, link, quantity in db.execute(
+            "SELECT id, service_id, link, quantity FROM boost_cart_lines WHERE cart_token=? ORDER BY id", (token,)):
+        entry = _entry_for(entries, service_id)
+        valid = entry is not None and entry["min_order"] <= quantity <= entry["max"]
+        price = line_price(entry["rate"], quantity, markup) if valid else None
+        if valid:
+            total += price
+        else:
+            ok = False
+        lines.append({"id": line_id, "service_id": service_id, "label": entry["label"] if entry else "Not available any more",
+                      "link": link, "quantity": quantity, "price": price, "available": valid})
+    total = cents_up(total)
+    return {"lines": lines, "total": total, "enough": total >= MIN_USD, "ok": ok and bool(lines)}
+
+
+def cart_checkout(db, token, crypto, invoice=None, now=None):
+    """Turn the cart into one payment. The lines are taken out of the cart in one atomic step, so a double click or two tabs
+    cannot create two payments for the same items; if the payment cannot be created they go back into the cart."""
+    summary = cart_summary(db, token)
+    if not summary["lines"]:
+        raise ValueError("Your cart is empty.")
+    if not summary["ok"]:
+        raise ValueError("Remove the items that are not available any more.")
+    with db:
+        taken = db.execute("DELETE FROM boost_cart_lines WHERE cart_token=? RETURNING id, service_id, link, quantity, created",
+                           (token,)).fetchall()
+    if not taken:
+        raise ValueError("Your cart is empty.")
+    try:
+        return create_group(db, [(s, l, q) for _, s, l, q, _ in taken], crypto, invoice, now)
+    except Exception:
+        with db:
+            for _, service_id, link, quantity, created in taken:
+                db.execute("INSERT INTO boost_cart_lines (cart_token, service_id, link, quantity, created) VALUES (?, ?, ?, ?, ?)",
+                           (token, service_id, link, quantity, created))
+        raise
+
+
+def cart_purge(db, now=None, older_than=7 * 86400):
+    now = int(time.time()) if now is None else now
+    with db:
+        db.execute("DELETE FROM boost_cart_lines WHERE cart_token IN (SELECT token FROM boost_carts WHERE updated < ?)", (now - older_than,))
+        db.execute("DELETE FROM boost_carts WHERE updated < ?", (now - older_than,))
 
 
 def refresh_open(db, now=None, every=120):
@@ -471,7 +738,11 @@ def retry(db, order_id):
 
 
 def close(db, order_id):
-    """Admin: mark an order as handled by hand (refunded, redone elsewhere)."""
+    """Admin: mark an order or a cart payment as handled by hand (refunded, redone elsewhere)."""
+    if BG_RE.fullmatch(order_id or ""):
+        with db:
+            return db.execute("UPDATE boost_groups SET status='CLOSED' WHERE group_id=? AND status IN ('REVIEW','PARTIAL','PENDING')",
+                              (order_id,)).rowcount == 1
     with db:
         return db.execute("UPDATE boost_orders SET status='CLOSED' WHERE order_id=? AND status IN"
                           " ('SUBMIT_FAILED','CHECK','REVIEW','SUBMITTED','SUBMITTING')", (order_id,)).rowcount == 1
@@ -500,12 +771,18 @@ def admin_alerts(db, now=None):
             continue
         if alerted != key:
             out.append((oid, key, text))
+    for gid, usd, alerted in db.execute("SELECT group_id, usd, alerted FROM boost_groups WHERE status='REVIEW' AND created > ?",
+                                        (now - 60 * 86400,)):
+        if alerted != "REVIEW":
+            out.append((gid, "REVIEW", f"Cart payment {gid} needs you: the payment arrived but does not match (${usd}). Check it in the Shkeeper "
+                                       f"panel and with /check, then /boost close {gid} when handled by hand."))
     return out
 
 
 def mark_alerted(db, order_id, key):
     with db:
-        db.execute("UPDATE boost_orders SET alerted=? WHERE order_id=?", (key, order_id))
+        db.execute("UPDATE boost_groups SET alerted=? WHERE group_id=?" if BG_RE.fullmatch(order_id)
+                   else "UPDATE boost_orders SET alerted=? WHERE order_id=?", (key, order_id))
 
 
 def worker(db_path):
@@ -517,6 +794,7 @@ def worker(db_path):
             if enabled():
                 submit_pending(db)
                 refresh_open(db)
+                cart_purge(db)
         except Exception:
             log.exception("Boost worker round failed")
         time.sleep(15)

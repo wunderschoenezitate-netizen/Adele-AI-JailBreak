@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 from decimal import Decimal
 from unittest import mock
@@ -339,7 +340,7 @@ class TierGroupingTests(BoostCase):
         import web
         boost.import_services(self.db, ["2|TikTok Views · Premium", "1|TikTok Views · Basic"])  # id 1 costs more per 1000 than id 2
         boost.set_markup(self.db, "0")
-        with mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]), \
+        with mock.patch.object(boost, "MIN_USD", Decimal("1")), mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]), \
                 mock.patch.object(web, "DB", os.path.join(self.tmp.name, "t.sqlite3")):
             landing = web.boost_landing().decode()
             page = web.boost_product_page("tiktok-views").decode()
@@ -352,23 +353,27 @@ class TierGroupingTests(BoostCase):
 
 
 class MinimumTests(BoostCase):
-    def test_the_minimum_total_does_not_distort_the_per_1000_price(self):
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(boost, "MIN_USD", Decimal("1"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_direct_purchase_quantity_comes_from_the_minimum_and_the_list_price_stays_true(self):
         self.open_shop("100")
         boost.import_services(self.db, ["1|Followers", "2|Views"])  # id 2: 0.10 per 1000 -> 0.20 with 100 %
         by_id = {e["id"]: e for e in boost.catalogue(self.db)}
         self.assertEqual(by_id[2]["per_1000"], Decimal("0.2"))
         self.assertEqual(boost.money(by_id[2]["per_1000"]), "0.20")
-        self.assertEqual((boost.money("100.0000"), boost.money("1.1250"), boost.money("0.021")), ("100.00", "1.125", "0.021"))
-        self.assertEqual(by_id[2]["min_order"], 5000)  # 5000 x 0.0002 = $1
-        self.assertEqual(by_id[1]["min_order"], 556)   # 0.0018 per unit: 556 units reach $1
-        self.assertEqual(boost.sell_price("0.10", 5000, "100"), Decimal("1.00"))
+        self.assertEqual((by_id[2]["min_order"], by_id[2]["direct_min"]), (100, 5000))  # 5000 x 0.0002 = $1
+        self.assertEqual(by_id[1]["direct_min"], 556)
 
-    def test_orders_below_the_minimum_are_refused_instead_of_overcharged(self):
+    def test_a_direct_order_below_the_minimum_is_refused_and_points_to_the_cart(self):
         self.open_shop("100")
         boost.import_services(self.db, ["2|Views"])
         with self.assertRaises(ValueError) as caught:
             boost.create_order(self.db, 2, "https://x.example/a", 1000, self.coin, invoice=self.invoice)
-        self.assertIn("5000", str(caught.exception))
+        self.assertIn("cart", str(caught.exception))
         self.assertEqual(self.invoices, [])
         order = boost.create_order(self.db, 2, "https://x.example/a", 5000, self.coin, invoice=self.invoice)
         self.assertEqual(order["usd"], "1.00")
@@ -377,7 +382,30 @@ class MinimumTests(BoostCase):
         self.open_shop("100")
         boost.import_services(self.db, ["2|Views"])
         with mock.patch.object(boost, "MIN_USD", Decimal("0.5")):
-            self.assertEqual({e["id"]: e for e in boost.catalogue(self.db)}[2]["min_order"], 2500)
+            self.assertEqual({e["id"]: e for e in boost.catalogue(self.db)}[2]["direct_min"], 2500)
+
+
+class RoundingAndLiveTests(BoostCase):
+    def test_list_price_rounds_down_from_one_dollar_and_up_below(self):
+        self.assertEqual(boost.per_1000("0.7157", "100"), Decimal("1.43"))     # 1.4314 -> 1.43
+        self.assertEqual(boost.per_1000("1.999", "0"), Decimal("1.99"))        # never rounded up above $1
+        self.assertEqual(boost.per_1000("0.0273", "100"), Decimal("0.0546"))   # below $1 the decimals stay
+        self.assertEqual(boost.per_1000("0.013125", "100"), Decimal("0.0263"))  # 0.02625 -> up
+        self.assertEqual(boost.sell_price("0.7157", 1000, "100"), Decimal("1.43"))  # shown = charged
+        self.assertEqual(boost.sell_price("0.7157", 10000, "100"), Decimal("14.30"))
+
+    def test_services_that_need_to_be_live_are_not_sold(self):
+        S = boost.provider_services()
+        original = dict(S)
+        S[3] = {"name": "TikTok Views [Account must be LIVE]", "category": "TikTok", "rate": Decimal("1"), "min": 10, "max": 1000, "type": "Default", "refill": False}
+        S[4] = {"name": "TikTok Lifetime Views", "category": "TikTok", "rate": Decimal("1"), "min": 10, "max": 1000, "type": "Default", "refill": False}
+        boost.set_markup(self.db, "0")
+        with mock.patch.object(boost, "provider_services", lambda force=False: S):
+            added, problems = boost.import_services(self.db, ["3|Live one", "4|Lifetime one", "1|Followers"])
+            self.assertEqual(added, 2)
+            self.assertIn("needs the account or stream to be live", problems[0])
+            self.db.execute("INSERT OR REPLACE INTO boost_services VALUES (3, 'Sneaked in')")
+            self.assertEqual({e["id"] for e in boost.catalogue(self.db)}, {1, 4})
 
 
 class StorefrontTests(BoostCase):
@@ -420,24 +448,283 @@ class StorefrontTests(BoostCase):
         self.assertIn("Adds followers to a public profile", self.web.boost_product_page("tiktok-followers").decode())
 
 
-class RoundingAndLiveTests(BoostCase):
-    def test_list_price_rounds_down_from_one_dollar_and_up_below(self):
-        self.assertEqual(boost.per_1000("0.7157", "100"), Decimal("1.43"))     # 1.4314 -> 1.43
-        self.assertEqual(boost.per_1000("1.999", "0"), Decimal("1.99"))        # never rounded up above $1
-        self.assertEqual(boost.per_1000("0.0273", "100"), Decimal("0.0546"))   # below $1 the decimals stay
-        self.assertEqual(boost.per_1000("0.013125", "100"), Decimal("0.0263"))  # 0.02625 -> up
-        self.assertEqual(boost.sell_price("0.7157", 1000, "100"), Decimal("1.43"))  # shown = charged
-        self.assertEqual(boost.sell_price("0.7157", 10000, "100"), Decimal("14.30"))
-
-    def test_services_that_need_to_be_live_are_not_sold(self):
-        S = boost.provider_services()
-        original = dict(S)
-        S[3] = {"name": "TikTok Views [Account must be LIVE]", "category": "TikTok", "rate": Decimal("1"), "min": 10, "max": 1000, "type": "Default", "refill": False}
-        S[4] = {"name": "TikTok Lifetime Views", "category": "TikTok", "rate": Decimal("1"), "min": 10, "max": 1000, "type": "Default", "refill": False}
+class CartTests(BoostCase):
+    def setUp(self):
+        super().setUp()
+        boost.import_services(self.db, ["1|TikTok Followers · Basic", "2|TikTok Views · Basic"])  # 0.90 and 0.10 per 1000
         boost.set_markup(self.db, "0")
-        with mock.patch.object(boost, "provider_services", lambda force=False: S):
-            added, problems = boost.import_services(self.db, ["3|Live one", "4|Lifetime one", "1|Followers"])
-            self.assertEqual(added, 2)
-            self.assertIn("needs the account or stream to be live", problems[0])
-            self.db.execute("INSERT OR REPLACE INTO boost_services VALUES (3, 'Sneaked in')")
-            self.assertEqual({e["id"] for e in boost.catalogue(self.db)}, {1, 4})
+        self.token = boost.cart_new(self.db)
+
+    def add(self, service, quantity, link="https://www.tiktok.com/@a"):
+        boost.cart_add(self.db, self.token, service, link, quantity)
+
+    def test_small_items_combine_to_the_minimum_and_one_payment_covers_all(self):
+        self.add(2, 500)   # 0.05
+        self.add(2, 500, "https://www.tiktok.com/@b")   # 0.05
+        summary = boost.cart_summary(self.db, self.token)
+        self.assertEqual((summary["total"], summary["enough"]), (Decimal("0.10"), True))
+        grp = boost.cart_checkout(self.db, self.token, self.coin, invoice=self.invoice)
+        self.assertEqual(self.invoices[0][0:1] + self.invoices[0][2:], (self.coin, "0.10", "USD"))
+        self.assertTrue(self.invoices[0][1].startswith("BG-"))
+        lines = boost.group_lines(self.db, grp["group_id"])
+        self.assertEqual([l["usd"] for l in lines], ["0.0500", "0.0500"])
+        self.assertEqual(boost.cart_summary(self.db, self.token)["lines"], [])  # the cart is empty now
+        self.assertEqual(boost.apply_callback(self.db, {"external_id": grp["group_id"], "status": "PAID", "paid": True,
+                                                         "fiat": "USD", "balance_fiat": "0.10"}), "paid")
+        self.assertEqual(boost.apply_callback(self.db, {"external_id": grp["group_id"], "status": "PAID", "paid": True,
+                                                         "fiat": "USD", "balance_fiat": "0.10"}), "duplicate: already paid")
+        boost.submit_pending(self.db)
+        boost.submit_pending(self.db)
+        self.assertEqual(len([c for c in self.provider.calls if c[0] == "add"]), 2)  # each line once
+        self.assertEqual({l["status"] for l in boost.group_lines(self.db, grp["group_id"])}, {"SUBMITTED"})
+
+    def test_the_total_is_rounded_up_once_and_never_below_the_sum(self):
+        self.add(2, 130)   # 0.013
+        self.add(2, 130, "https://www.tiktok.com/@b")  # 0.013
+        self.add(1, 100, "https://www.tiktok.com/@c")  # 0.09
+        self.assertEqual(boost.cart_summary(self.db, self.token)["total"], Decimal("0.12"))  # 0.116 -> 0.12
+
+    def test_below_the_minimum_the_cart_cannot_be_paid(self):
+        self.add(2, 500)
+        self.assertFalse(boost.cart_summary(self.db, self.token)["enough"])
+        with self.assertRaises(ValueError) as caught:
+            boost.cart_checkout(self.db, self.token, self.coin, invoice=self.invoice)
+        self.assertIn("minimum", str(caught.exception))
+        self.assertEqual(self.invoices, [])
+        self.assertEqual(len(boost.cart_summary(self.db, self.token)["lines"]), 1)  # nothing was taken out
+
+    def test_the_same_cart_cannot_be_paid_twice_and_a_failed_invoice_gives_the_items_back(self):
+        self.add(1, 1000)
+        boost.cart_checkout(self.db, self.token, self.coin, invoice=self.invoice)
+        with self.assertRaises(ValueError):
+            boost.cart_checkout(self.db, self.token, self.coin, invoice=self.invoice)  # empty now
+        self.assertEqual(len(self.invoices), 1)
+        self.add(1, 1000)
+        def broken(*a):
+            raise RuntimeError("shkeeper down")
+        with self.assertRaises(RuntimeError):
+            boost.cart_checkout(self.db, self.token, self.coin, invoice=broken)
+        self.assertEqual(len(boost.cart_summary(self.db, self.token)["lines"]), 1)
+
+    def test_a_cart_checkout_uses_todays_prices_not_a_stored_price(self):
+        self.add(1, 1000)   # 0.90 per 1000 at markup 0
+        boost.set_markup(self.db, "50")
+        self.assertEqual(boost.cart_summary(self.db, self.token)["total"], Decimal("1.35"))
+        grp = boost.cart_checkout(self.db, self.token, self.coin, invoice=self.invoice)
+        self.assertEqual(grp["usd"], "1.35")
+
+    def test_cart_input_is_validated(self):
+        for service, quantity, link in ((99, 1000, "https://x.example/a"), (1, 0, "https://x.example/a"), (1, -5, "https://x.example/a"),
+                                        (1, 50 - 1, "https://x.example/a"), (1, 10_000_001, "https://x.example/a"),
+                                        (1, 1000, "javascript:alert(1)"), (1, 1000, "https://x.example/ a")):
+            with self.assertRaises(ValueError, msg=(service, quantity, link)):
+                boost.cart_add(self.db, self.token, service, link, quantity)
+        with self.assertRaises(ValueError):
+            boost.cart_add(self.db, "x" * 32, 1, "https://x.example/a", 1000)  # a cart that does not exist
+        with self.assertRaises(ValueError):
+            boost.cart_add(self.db, "../etc/passwd", 1, "https://x.example/a", 1000)
+        for i in range(boost.MAX_LINES):
+            self.add(1, 100, f"https://x.example/{i}")
+        with self.assertRaises(ValueError):
+            self.add(1, 100, "https://x.example/one-too-many")
+
+    def test_a_service_that_disappears_blocks_the_checkout_and_old_carts_are_purged(self):
+        self.add(1, 1000)
+        boost.remove_service(self.db, 1)
+        summary = boost.cart_summary(self.db, self.token)
+        self.assertFalse(summary["ok"])
+        with self.assertRaises(ValueError):
+            boost.cart_checkout(self.db, self.token, self.coin, invoice=self.invoice)
+        self.assertEqual(self.invoices, [])
+        boost.cart_purge(self.db, now=int(time.time()) + 8 * 86400)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM boost_cart_lines").fetchone()[0], 0)
+
+    def test_only_the_owner_token_can_remove_a_line(self):
+        self.add(1, 1000)
+        line = boost.cart_summary(self.db, self.token)["lines"][0]["id"]
+        other = boost.cart_new(self.db)
+        self.assertFalse(boost.cart_remove(self.db, other, line))
+        self.assertTrue(boost.cart_remove(self.db, self.token, line))
+
+
+class PriceManipulationTests(BoostCase):
+    def setUp(self):
+        super().setUp()
+        boost.import_services(self.db, ["1|TikTok Followers · Basic"])
+        boost.set_markup(self.db, "0")
+
+    def paid(self, grp_or_order_id, usd, **extra):
+        payload = {"external_id": grp_or_order_id, "status": "PAID", "paid": True, "fiat": "USD", "balance_fiat": usd}
+        payload.update(extra)
+        return boost.apply_callback(self.db, payload)
+
+    def test_underpaying_by_five_percent_is_not_accepted_as_paid(self):
+        order = self.order(1000)   # $0.90 -> 0.90
+        self.assertTrue(self.paid(order["order_id"], "0.855").startswith("review"))  # 95 %: Shkeeper says PAID, we do not
+        self.assertEqual(boost.order(self.db, order["order_id"])["status"], "REVIEW")
+        boost.submit_pending(self.db)
+        self.assertEqual([c for c in self.provider.calls if c[0] == "add"], [])
+        self.assertEqual(self.paid(order["order_id"], "0.90"), "paid")  # the rest arrives: now it counts
+
+    def test_wrong_currency_and_garbage_amounts_never_pay(self):
+        order = self.order(1000)
+        for extra in ({"fiat": "EUR"}, {"fiat": "usd"}, {"balance_fiat": "abc"}, {"balance_fiat": "NaN"}, {"balance_fiat": "-5"},
+                      {"balance_fiat": None}, {"paid": "yes"}):
+            self.assertNotEqual(self.paid(order["order_id"], "0.90", **extra), "paid", msg=extra)
+        self.assertNotEqual(boost.order(self.db, order["order_id"])["status"], "PAID")
+
+    def test_a_raised_provider_price_holds_the_order_instead_of_selling_at_a_loss(self):
+        order = self.order(1000)   # paid $0.90 for cost 0.90
+        self.assertEqual(self.paid(order["order_id"], "0.90"), "paid")
+        boost._cache.update(at=0.0, services={})
+        SERVICES[0]["rate"] = "1.50"
+        try:
+            boost.submit_pending(self.db)
+        finally:
+            SERVICES[0]["rate"] = "0.90"
+        row = boost.order(self.db, order["order_id"])
+        self.assertEqual(row["status"], "SUBMIT_FAILED")
+        self.assertIn("above the sale price", row["provider_error"])
+        self.assertEqual([c for c in self.provider.calls if c[0] == "add"], [])
+        self.assertEqual(boost.admin_alerts(self.db)[0][1], "SUBMIT_FAILED")
+
+    def test_free_negative_or_nonsensical_provider_services_are_never_sold(self):
+        boost._cache.update(at=0.0, services={})
+        original = list(SERVICES)
+        SERVICES.extend([dict(SERVICES[0], service=7, rate="0"), dict(SERVICES[0], service=8, rate="-1"),
+                         dict(SERVICES[0], service=9, rate="1", min="500", max="100"), dict(SERVICES[0], service=10, rate="NaN")])
+        try:
+            live = boost.provider_services(force=True)
+        finally:
+            SERVICES[:] = original
+        self.assertEqual(sorted(live), [1, 2])
+
+    def test_quantity_input_is_ascii_digits_only(self):
+        for text in ("-5", "+5", "1e3", "1.5", "0x10", " 12", "١٢٣", "１２３", "", "1234567890", "12 3"):
+            self.assertIsNone(boost.QTY_RE.fullmatch(text), msg=text)
+        for text in ("1", "1000", "999999999"):
+            self.assertIsNotNone(boost.QTY_RE.fullmatch(text))
+
+    def test_a_cart_payment_below_its_total_does_not_start_any_line(self):
+        token = boost.cart_new(self.db)
+        boost.cart_add(self.db, token, 1, "https://x.example/a", 1000)
+        grp = boost.cart_checkout(self.db, token, self.coin, invoice=self.invoice)
+        self.assertTrue(self.paid(grp["group_id"], "0.50").startswith("review"))
+        boost.submit_pending(self.db)
+        self.assertEqual([c for c in self.provider.calls if c[0] == "add"], [])
+        self.assertEqual(boost.admin_alerts(self.db)[0][1], "REVIEW")
+        self.assertEqual(self.paid(grp["group_id"], "0.90"), "paid")
+
+
+class HttpTests(BoostCase):
+    """The real request handler on a local port: host routing, cart cookie, origin check, prices from the server only."""
+
+    def setUp(self):
+        super().setUp()
+        import http.client
+        import threading
+        import web
+        from http.server import ThreadingHTTPServer
+        self.http, self.web = http.client, web
+        boost.import_services(self.db, ["1|TikTok Followers · Basic", "2|TikTok Views · Basic"])
+        boost.set_markup(self.db, "0")
+        self.db.commit()
+        for p in (mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]),
+                  mock.patch.object(web.shkeeper_api, "create_invoice", lambda c, i, a, fiat=None: self.invoice(c, i, a, fiat)),
+                  mock.patch.object(web, "DB", os.path.join(self.tmp.name, "t.sqlite3")), mock.patch.object(web, "BOOST_HOST", "boost.test"),
+                  mock.patch.object(web, "_rate", {})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.server_close)
+
+    def request(self, method, path, body=None, headers=None, host="boost.test"):
+        conn = self.http.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        conn.request(method, path, body, {"Host": host, "Content-Type": "application/x-www-form-urlencoded", **(headers or {})})
+        response = conn.getresponse()
+        data = response.read().decode()
+        out = (response.status, {k.lower(): v for k, v in response.getheaders()}, data)
+        conn.close()
+        return out
+
+    def test_a_client_cannot_set_the_price_or_use_odd_numbers(self):
+        base = "service=1&link=https%3A%2F%2Ftiktok.com%2F%40a&coin=" + self.coin + "&action=buy"
+        status, headers, _ = self.request("POST", "/order", base + "&quantity=1000&usd=0.01&price=0.01&amount=0.01&total=0.01&cost=0")
+        self.assertEqual(status, 303)
+        self.assertEqual(self.db.execute("SELECT usd FROM boost_orders").fetchone()[0], "0.90")  # the server's price, nothing else
+        for quantity in ("-5", "0", "1e3", "1.5", "%EF%BC%91%EF%BC%90%EF%BC%90%EF%BC%90", "99999999999999999999", "abc", ""):
+            status, _, _ = self.request("POST", "/order", base + "&quantity=" + quantity)
+            self.assertEqual(status, 400, msg=quantity)
+
+    def test_cart_flow_over_http_with_the_cookie(self):
+        form = "service=2&link=https%3A%2F%2Ftiktok.com%2F%40a&quantity=500&action=cart"
+        status, headers, _ = self.request("POST", "/order", form)
+        self.assertEqual((status, headers["location"]), (303, "/cart"))
+        cookie = headers["set-cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        jar = {"Cookie": cookie.split(";")[0]}
+        self.request("POST", "/order", form.replace("%40a", "%40b"), jar)
+        status, _, page = self.request("GET", "/cart", headers=jar)
+        self.assertEqual(status, 200)
+        self.assertIn("$0.10", page)
+        status, headers, _ = self.request("POST", "/cart/checkout", "coin=" + self.coin, jar)
+        self.assertEqual(status, 303)
+        status, _, order_page = self.request("GET", headers["location"])
+        self.assertIn(self.invoices[-1][1], order_page)   # the BG id
+        self.assertEqual(self.invoices[-1][2], "0.10")
+        # without the cookie nobody else sees or pays this cart
+        status, _, other = self.request("GET", "/cart")
+        self.assertIn("Your cart is empty", other)
+
+    def test_a_forged_cookie_and_a_foreign_origin_do_nothing(self):
+        forged = {"Cookie": "boost_cart=" + "A" * 32}
+        status, _, _ = self.request("POST", "/order", "service=2&link=https%3A%2F%2Ftiktok.com%2F%40a&quantity=500&action=cart", forged)
+        self.assertEqual(status, 303)  # a new cart is made, the guessed token is not adopted
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM boost_cart_lines WHERE cart_token=?", ("A" * 32,)).fetchone()[0], 0)
+        form = "service=1&link=https%3A%2F%2Ftiktok.com%2F%40a&quantity=1000&coin=" + self.coin + "&action=buy"
+        status, _, _ = self.request("POST", "/order", form, {"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+        status, _, _ = self.request("POST", "/order", form, {"Origin": "null"})
+        self.assertEqual(status, 403)
+        status, _, _ = self.request("POST", "/order", form, {"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(status, 403)
+        status, _, _ = self.request("POST", "/order", form, {"Sec-Fetch-Site": "same-site"})
+        self.assertEqual(status, 403)
+        status, _, _ = self.request("POST", "/order", form, {"Origin": "null", "Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(status, 303)
+        status, _, _ = self.request("POST", "/order", form, {"Origin": "https://boost.test"})
+        self.assertEqual(status, 303)
+        status, _, _ = self.request("POST", "/cart/checkout", "coin=" + self.coin, {"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+
+    def test_the_main_site_does_not_serve_the_boost_cart(self):
+        status, _, _ = self.request("GET", "/cart", host="adeleai.org")
+        self.assertEqual(status, 404)
+        status, _, _ = self.request("POST", "/cart/checkout", "coin=BTC", host="adeleai.org")
+        self.assertEqual(status, 404)
+
+    def test_rate_limits_apply_to_orders_and_to_the_cart(self):
+        form = "service=1&link=https%3A%2F%2Ftiktok.com%2F%40a&quantity=1000&coin=" + self.coin + "&action=buy"
+        codes = [self.request("POST", "/order", form)[0] for _ in range(self.web.ORDERS_PER_IP_PER_HOUR + 2)]
+        self.assertEqual(codes[:self.web.ORDERS_PER_IP_PER_HOUR], [303] * self.web.ORDERS_PER_IP_PER_HOUR)
+        self.assertEqual(codes[-1], 429)
+
+
+class QuantityCapTests(BoostCase):
+    def test_the_largest_line_is_capped_whatever_the_provider_says(self):
+        boost._cache.update(at=0.0, services={})
+        original = dict(SERVICES[1])
+        SERVICES[1]["max"] = "2147483647"
+        try:
+            boost.import_services(self.db, ["2|TikTok Views · Basic"])
+            boost.set_markup(self.db, "0")
+            self.assertEqual(boost.catalogue(self.db)[0]["max"], boost.MAX_QTY)
+            with self.assertRaises(ValueError):
+                boost.create_order(self.db, 2, "https://x.example/a", boost.MAX_QTY + 1, self.coin, invoice=self.invoice)
+        finally:
+            SERVICES[1].clear()
+            SERVICES[1].update(original)
