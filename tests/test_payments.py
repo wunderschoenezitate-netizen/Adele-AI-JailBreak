@@ -398,7 +398,7 @@ class LookupTests(Base):
         self.assertIn("[Crypto Bot]", "\n".join(self.lookup.find(self.db, "88")))
         self.assertIn("charge=CHG-XYZ-1", "\n".join(self.lookup.find(self.db, "CHG-XYZ")))
         self.assertIn("[key]", "\n".join(self.lookup.find(self.db, self.key.lower())))
-        self.assertNotIn("[key]", "\n".join(self.lookup.find(self.db, "99")))
+        self.assertNotIn("[key]", "\n".join(self.lookup.find(self.db, "CHG-XYZ")))  # letters outside hex: cannot hit a random order id
         self.assertIn("Nothing found", self.lookup.find(self.db, "definitely-not-there")[0])
 
     def test_the_tool_does_not_write(self):

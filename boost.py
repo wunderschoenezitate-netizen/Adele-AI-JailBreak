@@ -16,7 +16,7 @@ import re
 import secrets
 import threading
 import time
-from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
@@ -122,9 +122,18 @@ def set_markup(db, percent):
         db.execute("INSERT OR REPLACE INTO settings VALUES ('boost_markup', ?)", (str(value),))
 
 
+def per_1000(rate, markup):
+    """The list price per 1000 units, exactly what a customer is charged per 1000. From $1 up it is rounded down to the
+    cent (1.4314 -> 1.43); below $1 it keeps up to four decimals, rounded up (0.02625 -> 0.0263)."""
+    value = Decimal(rate) * (1 + Decimal(markup) / 100)
+    if value >= 1:
+        return value.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+    return value.quantize(Decimal("0.0001"), rounding=ROUND_CEILING)
+
+
 def raw_price(rate, quantity, markup):
-    """Customer price in USD (rounded up to the cent) for `quantity` units at provider `rate` per 1000, no minimum."""
-    return (Decimal(rate) * quantity / 1000 * (1 + Decimal(markup) / 100)).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+    """Customer price in USD (rounded up to the cent) for `quantity` units at the list price, no minimum."""
+    return (per_1000(rate, markup) * quantity / 1000).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
 
 
 def sell_price(rate, quantity, markup):
@@ -132,14 +141,9 @@ def sell_price(rate, quantity, markup):
     return max(MIN_USD, raw_price(rate, quantity, markup)).quantize(Decimal("0.01"))
 
 
-def per_1000(rate, markup):
-    """Customer price per 1000 units, shown as it is (not lifted to the minimum order total)."""
-    return (Decimal(rate) * (1 + Decimal(markup) / 100)).quantize(Decimal("0.0001"), rounding=ROUND_CEILING)
-
-
 def min_quantity(rate, markup, service_min):
     """Smallest quantity that is allowed: the provider's minimum, or more when the minimum order total needs it."""
-    unit = Decimal(rate) * (1 + Decimal(markup) / 100) / 1000
+    unit = per_1000(rate, markup) / 1000
     if unit <= 0:
         return service_min
     return max(service_min, int((MIN_USD / unit).to_integral_value(rounding=ROUND_CEILING)))
@@ -161,6 +165,14 @@ def add_service(db, service_id, label=None):
     return info
 
 
+LIVE_RE = re.compile(r"\blive\b", re.I)
+
+
+def needs_live(info):
+    """True for services that only work while the account or stream is live; they are not sold."""
+    return bool(LIVE_RE.search(f"{info['name']} {info['category']}"))
+
+
 def import_services(db, lines):
     """Add many services from lines of `id|label` (label optional; blank lines and # comments are skipped).
     Returns (added, problems). Existing entries are updated; unknown ids are reported and skipped."""
@@ -174,6 +186,9 @@ def import_services(db, lines):
             ident, _, label = line.partition("|")
             if not ident.strip().isdigit() or int(ident) not in live:
                 problems.append(f"line {number}: no provider service {ident.strip()!r}")
+                continue
+            if needs_live(live[int(ident)]):
+                problems.append(f"line {number}: service {int(ident)} needs the account or stream to be live, not added")
                 continue
             db.execute("INSERT OR REPLACE INTO boost_services VALUES (?, ?)",
                        (int(ident), (label.strip() or live[int(ident)]["name"])[:80]))
@@ -194,7 +209,7 @@ def catalogue(db):
     out = []
     for service_id, label in db.execute("SELECT service_id, label FROM boost_services ORDER BY service_id"):
         info = live.get(service_id)
-        if info:
+        if info and not needs_live(info):
             out.append({"id": service_id, "label": label, "category": info["category"], "rate": info["rate"], "min": info["min"], "max": info["max"],
                         "per_1000": None if markup is None else per_1000(info["rate"], markup),
                         "min_order": info["min"] if markup is None else min_quantity(info["rate"], markup, info["min"]),
