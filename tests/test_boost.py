@@ -236,8 +236,11 @@ class AdminAndPageTests(BoostCase):
         self.open_shop()
         with mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]), mock.patch.object(web, "DB", os.path.join(self.tmp.name, "t.sqlite3")):
             html_page = web.boost_landing().decode()
-            self.assertIn("TikTok followers", html_page)
-            self.assertIn('action="/order"', html_page)
+            self.assertIn('href="/p/tiktok"', html_page)  # no " · " in the label: the provider category is the product
+            product = web.boost_product_page("tiktok").decode()
+            self.assertIn("TikTok followers", product)
+            self.assertIn('action="/order"', product)
+            self.assertIsNone(web.boost_product_page("nope"))
             order = self.order()
             self.assertIn(order["address"], web.boost_order_page(boost.order(self.db, order["order_id"])).decode())
             self.pay(order)
@@ -311,15 +314,10 @@ class ImportTests(BoostCase):
         self.assertEqual(boost.import_services(self.db, ["1|Renamed"])[0], 1)
         self.assertEqual(self.db.execute("SELECT label FROM boost_services WHERE service_id=1").fetchone()[0], "Renamed")
 
-    def test_the_order_form_groups_services_by_category(self):
-        import web
+    def test_labels_without_a_dot_use_the_provider_category_as_product(self):
         boost.import_services(self.db, ["1|Followers", "2|Views"])
         boost.set_markup(self.db, "20")
-        with mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]), \
-                mock.patch.object(web, "DB", os.path.join(self.tmp.name, "t.sqlite3")):
-            page = web.boost_landing().decode()
-        self.assertEqual(page.count('<optgroup label="TikTok">'), 1)
-        self.assertIn(">Views (", page)
+        self.assertEqual([p["name"] for p in boost.products(self.db)], ["TikTok"])
 
 
 class LargeAnswerTests(unittest.TestCase):
@@ -343,9 +341,14 @@ class TierGroupingTests(BoostCase):
         boost.set_markup(self.db, "0")
         with mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]), \
                 mock.patch.object(web, "DB", os.path.join(self.tmp.name, "t.sqlite3")):
-            page = web.boost_landing().decode()
-        self.assertEqual(page.count('<optgroup label="TikTok Views">'), 1)
-        self.assertLess(page.index("TikTok Views · Premium"), page.index("TikTok Views · Basic"))  # cheapest first: id 2 (0.10) before id 1 (0.90)
+            landing = web.boost_landing().decode()
+            page = web.boost_product_page("tiktok-views").decode()
+        self.assertEqual(landing.count('href="/p/tiktok-views"'), 1)
+        self.assertIn("2 options", landing)
+        self.assertLess(page.index(">Premium<"), page.index(">Basic<"))  # cheapest first: id 2 (0.10) before id 1 (0.90)
+        self.assertIn("10,000 = $1.00", page)  # id 2: 0.10 per 1000, the $1 minimum needs 10,000
+        self.assertIn("5,000 = $4.50", page)   # id 1: 0.90 per 1000
+        self.assertNotIn("1,000 = ", page)      # below the smallest quantity of both plans
 
 
 class MinimumTests(BoostCase):
@@ -354,7 +357,8 @@ class MinimumTests(BoostCase):
         boost.import_services(self.db, ["1|Followers", "2|Views"])  # id 2: 0.10 per 1000 -> 0.20 with 100 %
         by_id = {e["id"]: e for e in boost.catalogue(self.db)}
         self.assertEqual(by_id[2]["per_1000"], Decimal("0.2"))
-        self.assertEqual(boost.money(by_id[2]["per_1000"]), "0.2")
+        self.assertEqual(boost.money(by_id[2]["per_1000"]), "0.20")
+        self.assertEqual((boost.money("100.0000"), boost.money("1.1250"), boost.money("0.021")), ("100.00", "1.125", "0.021"))
         self.assertEqual(by_id[2]["min_order"], 5000)  # 5000 x 0.0002 = $1
         self.assertEqual(by_id[1]["min_order"], 556)   # 0.0018 per unit: 556 units reach $1
         self.assertEqual(boost.sell_price("0.10", 5000, "100"), Decimal("1.00"))
@@ -374,3 +378,43 @@ class MinimumTests(BoostCase):
         boost.import_services(self.db, ["2|Views"])
         with mock.patch.object(boost, "MIN_USD", Decimal("0.5")):
             self.assertEqual({e["id"]: e for e in boost.catalogue(self.db)}[2]["min_order"], 2500)
+
+
+class StorefrontTests(BoostCase):
+    def setUp(self):
+        super().setUp()
+        import web
+        self.web = web
+        for p in (mock.patch.object(web.shkeeper_api, "available_coins", lambda: [self.coin]),
+                  mock.patch.object(web, "DB", os.path.join(self.tmp.name, "t.sqlite3"))):
+            p.start()
+            self.addCleanup(p.stop)
+        boost.import_services(self.db, ["1|TikTok Followers · Basic (no refill)", "2|TikTok Followers · Standard (30-day refill)"])
+        boost.set_markup(self.db, "100")
+
+    def test_cards_group_by_platform_and_show_the_starting_price(self):
+        page = self.web.boost_landing().decode()
+        self.assertIn('<h2 id="h-tiktok">TikTok</h2>', page)
+        self.assertIn("Starting from", page)
+        self.assertIn("$0.20 <small>per 1000</small>", page)  # id 2: 0.10 x 2
+        self.assertIn("2 options", page)
+
+    def test_product_page_has_description_plans_and_form_and_a_default_plan(self):
+        page = self.web.boost_product_page("tiktok-followers").decode()
+        self.assertIn("Adds followers to a public profile", page)
+        self.assertIn("No refund after an order has started", page)
+        self.assertEqual(page.count('name="service"'), 2)
+        self.assertIn('name="link"', page)
+        self.assertIn('value="1" checked', self.web.boost_product_page("tiktok-followers", chosen=1).decode())
+        self.assertIn("alert", self.web.boost_product_page("tiktok-followers", "Boom").decode())
+
+    def test_the_admin_can_replace_and_clear_a_description(self):
+        db = self.db
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+        db.commit()
+        boost.set_description(db, "tiktok-followers", "My own <b>text</b>")
+        page = self.web.boost_product_page("tiktok-followers").decode()
+        self.assertIn("My own &lt;b&gt;text&lt;/b&gt;", page)  # escaped
+        self.assertNotIn("Adds followers to a public profile", page)
+        boost.set_description(db, "tiktok-followers", "-")
+        self.assertIn("Adds followers to a public profile", self.web.boost_product_page("tiktok-followers").decode())

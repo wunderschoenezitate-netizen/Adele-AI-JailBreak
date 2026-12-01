@@ -630,51 +630,79 @@ def order_page(order):
 
 
 BOOST_CSS = """
-.boost-form input[type=url],.boost-form input[type=number],.boost-form select{width:100%;box-sizing:border-box;padding:.85rem 1rem;
+.boost-form input[type=url],.boost-form input[type=number]{width:100%;box-sizing:border-box;padding:.85rem 1rem;
 border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);color:var(--text);font:inherit;min-height:48px}
+.boost-form .checkout-bar{position:static;margin:0;padding:.5rem 0 1rem;background:none;border:0;box-shadow:none}
 .boost-form label.f{display:block;margin:0 0 1rem}.boost-form label.f>span{display:block;margin:0 0 .4rem;color:var(--text-2)}
+.p-grid{display:grid;gap:1rem;grid-template-columns:repeat(auto-fill,minmax(250px,1fr))}
+.p-card{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--bg-2);color:var(--text);text-decoration:none;transition:border-color .2s,transform .2s}
+.p-card:hover,.p-card:focus-visible{border-color:var(--gold);transform:translateY(-2px)}
+.p-art{position:relative;display:flex;flex-direction:column;justify-content:flex-end;gap:.2rem;min-height:9rem;padding:1.1rem}
+.p-art b{font:700 2.4rem/1 var(--display);letter-spacing:.02em}.p-art em{font:500 1rem/1.2 var(--display);font-style:normal;color:#ffffffcc}
+.p-badge{position:absolute;top:.8rem;right:.8rem;padding:.25rem .65rem;border:1px solid #ffffff44;border-radius:999px;background:#00000066;font-size:.78rem}
+.p-body{display:grid;gap:.9rem;padding:1rem 1.1rem 1.1rem}.p-body h3{margin:0;font:600 1.05rem/1.25 var(--display)}
+.p-foot{display:flex;align-items:end;justify-content:space-between;gap:1rem}
+.p-from{display:block;color:var(--text-2);font-size:.75rem;letter-spacing:.06em;text-transform:uppercase}
+.p-price{font:600 1.5rem/1.1 var(--mono);color:var(--gold-hi)}.p-price small{font-size:.8rem;color:var(--text-2)}
+.p-go{display:grid;place-items:center;width:2.6rem;height:2.6rem;border:1px solid var(--line-2);border-radius:10px;color:var(--gold)}
+.crumbs{margin:0 0 1.2rem;color:var(--text-2);font-size:.9rem}.crumbs a{color:var(--text-2)}
+.p-layout{display:grid;gap:1.5rem}@media(min-width:900px){.p-layout{grid-template-columns:1.15fr 1fr;align-items:start}.p-buy{position:sticky;top:1rem}}
+.p-hero{border:1px solid var(--line);border-radius:16px;overflow:hidden;margin-bottom:1rem}.p-hero .p-art{min-height:12rem}
+.p-info{padding:1.2rem;border:1px solid var(--line);border-radius:16px;background:var(--bg-2)}
+.p-info h2{font:600 1.05rem/1.2 var(--display);margin:0 0 .6rem}.p-info ul{margin:0 0 1.2rem;padding-left:1.1rem;color:var(--text-2)}.p-info li{margin:.35rem 0}
+.p-info p{color:var(--text-2);margin:0 0 1rem}
+.tier{position:relative;display:grid;gap:.25rem;margin:0 0 .6rem;padding:.9rem 1rem;border:1.5px solid var(--line);border-radius:12px;background:var(--surface);cursor:pointer}
+.tier input{position:absolute;opacity:0;width:1px;height:1px}.tier:hover{border-color:var(--line-2)}
+.tier:has(input:checked){border-color:var(--gold);background:linear-gradient(160deg,#2a2112,var(--surface) 70%)}
+.tier-top{display:flex;justify-content:space-between;gap:1rem;align-items:baseline}.tier-name{font:600 1rem/1.3 var(--display)}
+.tier-price{font:600 1.1rem/1 var(--mono);color:var(--gold-hi);white-space:nowrap}.tier-meta{color:var(--text-2);font-size:.85rem}
+.tier-ladder{color:var(--text-2);font-size:.82rem;font-family:var(--mono)}
 """
-BOOST_STEPS = [("term", "Choose a service", "Pick what you need, paste the link and set a quantity."),
+BOOST_STEPS = [("term", "Pick a product", "Choose a platform and what you need."),
                ("wallet", "Pay in crypto", "You get an address and the exact amount to send."),
                ("send", "We start the order", "It starts as soon as the payment is confirmed. The order page shows the progress.")]
+PLATFORM_ART = {"TikTok": ("TT", "linear-gradient(135deg,#1b0f33,#0b3d4a)"), "Instagram": ("IG", "linear-gradient(135deg,#3a1238,#4d2a12)"),
+                "YouTube": ("YT", "linear-gradient(135deg,#3b0f16,#1b0b0d)"), "Telegram": ("TG", "linear-gradient(135deg,#0b2b45,#0b1633)")}
 
 
-def boost_landing(error=""):
+def _art(product, badge=""):
+    letters, background = PLATFORM_ART.get(product["platform"], ("··", "linear-gradient(135deg,#222,#111)"))
+    return (f'<div class="p-art" style="background:{background}">{badge}<b>{letters}</b>'
+            f'<em>{html.escape(product["kind"] or product["name"])}</em></div>')
+
+
+def _boost_products():
+    """(reason the shop is closed or None, products)."""
     db = access.connect(DB)
     try:
         reason = boost.closed_reason(db)
+        if reason:
+            return reason, []
         try:
-            services = [] if reason else boost.catalogue(db)
+            return None, boost.products(db)
         except boost.ProviderError:
-            services, reason = [], "The service list is not reachable right now. Please try again shortly."
+            return "The service list is not reachable right now. Please try again shortly.", []
     finally:
         db.close()
-    coins = shkeeper_api.available_coins()
+
+
+def boost_landing(error=""):
+    reason, products = _boost_products()
     err = f'<p class="notice" role="alert">{html.escape(error)}</p>' if error else ""
-    if reason or not services or not coins:
-        msg = reason or ("Payments are paused right now. Please try again shortly." if services else "No services are available yet.")
-        form = f'<p class="notice" role="status">{html.escape(msg)}</p>'
+    if reason or not products:
+        sections = f'<p class="notice" role="status">{html.escape(reason or "No services are available yet.")}</p>'
     else:
-        def group_of(s):
-            # "TikTok Followers · Basic" is listed under "TikTok Followers"; labels without " · " use the provider's category.
-            return s["label"].split(" · ", 1)[0] if " · " in s["label"] else (s["category"] or "Other")
-        groups = {}
-        for s in sorted(services, key=lambda s: (group_of(s), s["rate"])):
-            groups.setdefault(group_of(s), []).append(
-                f'<option value="{s["id"]}">{html.escape(s["label"])} (${boost.money(s["per_1000"])} per 1000, {s["min_order"]} to {s["max"]})</option>')
-        options = "".join(f'<optgroup label="{html.escape(name)}">{"".join(items)}</optgroup>' for name, items in groups.items())
-        tiles = "".join(
-            f'<label class="coin"><input type="radio" name="coin" value="{c}"{" checked" if i == 0 else ""}>{coin_badge(c)}'
-            f'<span class="coin-name">{html.escape(COIN_META.get(c, (c, "", cfg.COIN_LABELS.get(c, c), None))[2])}</span></label>'
-            for i, c in enumerate(coins))
-        form = (f'<form class="checkout boost-form" method="post" action="/order">{err}'
-                f'<label class="f"><span>Service</span><select name="service" required>{options}</select></label>'
-                '<label class="f"><span>Link</span><input type="url" name="link" placeholder="https://" maxlength="300" required></label>'
-                '<label class="f"><span>Quantity</span><input type="number" name="quantity" min="1" step="1" inputmode="numeric" required></label>'
-                f'<fieldset><legend>Pay with</legend><div class="coins">{tiles}</div></fieldset>'
-                '<div class="checkout-bar"><p class="summary"><span>You see the total on the next page. Nothing is charged until you send the payment.</span></p>'
-                '<button class="cta" type="submit">Continue to payment</button></div>'
-                f'<p class="fine">The profile or post must be public. We cannot change a link after the order has started. The smallest order total is ${boost.money(boost.MIN_USD)}, which sets the smallest quantity for cheap services.</p></form>')
+        sections = ""
+        for platform in dict.fromkeys(p["platform"] for p in products):
+            cards = ""
+            for p in (q for q in products if q["platform"] == platform):
+                cheapest = min(i["per_1000"] for i in p["items"])
+                n = len(p["items"])
+                badge = f'<span class="p-badge">{n} option{"s" if n != 1 else ""}</span>'
+                cards += (f'<a class="p-card" href="/p/{p["slug"]}">{_art(p, badge)}<div class="p-body"><h3>{html.escape(p["name"])}</h3>'
+                          f'<div class="p-foot"><div><span class="p-from">Starting from</span><span class="p-price">${boost.money(cheapest)} <small>per 1000</small></span></div>'
+                          f'<span class="p-go" aria-hidden="true">{icon("send")}</span></div></div></a>')
+            sections += f'<section class="block" aria-labelledby="h-{platform.lower()}"><h2 id="h-{platform.lower()}">{html.escape(platform)}</h2><div class="p-grid">{cards}</div></section>'
     steps = "".join(f'<li><span class="step-icon">{icon(ic)}</span><div><span class="step-n">Step {i}</span>'
                     f'<h3>{html.escape(t)}</h3><p>{html.escape(d)}</p></div></li>' for i, (ic, t, d) in enumerate(BOOST_STEPS, 1))
     faq = [("Is it safe for my account?", "We never ask for a password. We only need a public link. Platforms can remove or drop "
@@ -687,10 +715,62 @@ def boost_landing(error=""):
     return page("AdeleAI Boost", f"""
 <section class="hero"><div class="hero-bg" aria-hidden="true"></div><div class="hero-grid"><div>
 <h1>Social media boosts</h1><p class="lede">Followers, likes and views for public profiles and posts. Pay in crypto, no account needed.</p></div></div></section>
-<section class="block" aria-labelledby="buy-h"><h2 id="buy-h">Place an order</h2>{form}</section>
+{err}{sections}
 <section class="block" aria-labelledby="how-h"><h2 id="how-h">How it works</h2><ol class="timeline">{steps}</ol></section>
 <section class="block faq" aria-labelledby="faq-h"><h2 id="faq-h">Questions</h2>{faq_html}
 <p class="fine">Support: <a href="https://t.me/{html.escape(BOOST_BOT)}">Telegram bot</a>.</p></section>""", extra_css=BOOST_CSS, boost_shop=True)
+
+
+def boost_product_page(slug, error="", chosen=None):
+    """Detail page of one product: description, the plans to choose from and the order form. None when the slug is unknown."""
+    db = access.connect(DB)
+    try:
+        reason = boost.closed_reason(db)
+        try:
+            products = [] if reason else boost.products(db)
+        except boost.ProviderError:
+            products, reason = [], "The service list is not reachable right now. Please try again shortly."
+        product = next((p for p in products if p["slug"] == slug), None)
+        intro, bullets = boost.description(db, product) if product else ("", [])
+    finally:
+        db.close()
+    if product is None:
+        return None
+    coins = shkeeper_api.available_coins()
+    items = product["items"]
+    default = chosen if chosen in {i["id"] for i in items} else items[min(1, len(items) - 1)]["id"]
+    tiers = ""
+    for i in items:
+        steps = [q for q in (1000, 5000, 10000) if i["min_order"] <= q <= i["max"]]
+        ladder = ('<span class="tier-ladder">' + " · ".join(f'{q:,} = ${boost.sell_price(i["rate"], q, i["markup"])}' for q in steps) + '</span>') if steps else ""
+        tiers += (f'<label class="tier"><input type="radio" name="service" value="{i["id"]}"{" checked" if i["id"] == default else ""}>'
+                  f'<span class="tier-top"><span class="tier-name">{html.escape(i["tier"])}</span>'
+                  f'<span class="tier-price">${boost.money(i["per_1000"])} <small>per 1000</small></span></span>'
+                  f'<span class="tier-meta">Order {i["min_order"]:,} to {i["max"]:,}</span>{ladder}</label>')
+    tiles = "".join(
+        f'<label class="coin"><input type="radio" name="coin" value="{c}"{" checked" if n == 0 else ""}>{coin_badge(c)}'
+        f'<span class="coin-name">{html.escape(COIN_META.get(c, (c, "", cfg.COIN_LABELS.get(c, c), None))[2])}</span></label>'
+        for n, c in enumerate(coins))
+    err = f'<p class="notice" role="alert">{html.escape(error)}</p>' if error else ""
+    if coins:
+        form = (f'<form class="checkout boost-form" method="post" action="/order">{err}'
+                f'<fieldset><legend>Plan</legend>{tiers}</fieldset>'
+                '<label class="f"><span>Link</span><input type="url" name="link" placeholder="https://" maxlength="300" required></label>'
+                '<label class="f"><span>Quantity</span><input type="number" name="quantity" min="1" step="1" inputmode="numeric" required></label>'
+                f'<fieldset><legend>Pay with</legend><div class="coins">{tiles}</div></fieldset>'
+                '<div class="checkout-bar"><p class="summary"><span>You see the total on the next page. Nothing is charged until you send the payment.</span></p>'
+                '<button class="cta" type="submit">Continue to payment</button></div>'
+                f'<p class="fine">The smallest order total is ${boost.money(boost.MIN_USD)}, which sets the smallest quantity for cheap plans.</p></form>')
+    else:
+        form = '<p class="notice" role="status">Payments are paused right now. Please try again shortly.</p>'
+    info = "".join(f"<li>{html.escape(t)}</li>" for t in bullets)
+    body = (f'<p class="crumbs"><a href="/">Home</a> / <a href="/#h-{html.escape(product["platform"].lower())}">{html.escape(product["platform"])}</a> / {html.escape(product["name"])}</p>'
+            f'<div class="p-layout"><div><div class="p-hero">{_art(product)}</div><div class="p-info">'
+            f'<h2>{html.escape(product["name"])}</h2><p>{html.escape(intro)}</p>' + (f"<ul>{info}</ul>" if info else "")
+            + '<h2>How the plans differ</h2><p>' + html.escape(boost.TIER_NOTE) + '</p><h2>Good to know</h2><ul>'
+            + "".join(f"<li>{html.escape(t)}</li>" for t in boost.COMMON_NOTES)
+            + f'</ul></div></div><div class="p-buy">{form}</div></div>')
+    return page(product["name"] + " | AdeleAI Boost", body, extra_css=BOOST_CSS, boost_shop=True)
 
 
 BOOST_STATUS = {
@@ -807,6 +887,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, data, STATIC_TYPES[path], {"Cache-Control": "public, max-age=604800"})
         elif path == "/healthz":
             self.send_body(200, b"ok", "text/plain")
+        elif path.startswith("/p/") and self.is_boost():
+            found = boost_product_page(path[len("/p/"):])
+            if found is None:
+                self.send_body(404, page("Not found", "<h1>Product not found</h1>", boost_shop=True))
+            else:
+                self.send_body(200, found)
         elif path.startswith("/o/") and self.is_boost():
             db = access.connect(DB)
             try:
@@ -867,29 +953,42 @@ class Handler(BaseHTTPRequestHandler):
             db.close()
         self.send_body(303, b"", "text/plain", {"Location": f"/order/{order['token']}"})
 
+    def boost_error(self, status, message, service=None):
+        slug = None
+        if service is not None:
+            db = access.connect(DB)
+            try:
+                slug = boost.product_slug_for_service(db, service)
+            except Exception:
+                slug = None
+            finally:
+                db.close()
+        found = boost_product_page(slug, message, service) if slug else None
+        self.send_body(status, found if found else boost_landing(message))
+
     def new_boost_order(self, body):
         form = parse_qs(body.decode("utf-8", "replace"), max_num_fields=10)
         field = lambda name: form.get(name, [""])[0]
         try:
             service, quantity = int(field("service")), int(field("quantity"))
         except ValueError:
-            self.send_body(400, boost_landing("Please choose a service and enter a quantity."))
+            self.boost_error(400, "Please choose a plan and enter a quantity.")
             return
         if field("coin") not in shkeeper_api.available_coins():
-            self.send_body(400, boost_landing("Please choose an available coin."))
+            self.boost_error(400, "Please choose an available coin.", service)
             return
         if not allow_order(self.client_ip()):
-            self.send_body(429, boost_landing("Too many orders from your connection. Please try again later."))
+            self.boost_error(429, "Too many orders from your connection. Please try again later.", service)
             return
         db = access.connect(DB)
         try:
             created = boost.create_order(db, service, field("link"), quantity, field("coin"))
         except ValueError as exc:
-            self.send_body(400, boost_landing(str(exc)))
+            self.boost_error(400, str(exc), service)
             return
         except Exception:
             log.exception("Boost order creation failed")
-            self.send_body(502, boost_landing("The payment service is not reachable right now. Please try again shortly."))
+            self.boost_error(502, "The payment service is not reachable right now. Please try again shortly.", service)
             return
         finally:
             db.close()

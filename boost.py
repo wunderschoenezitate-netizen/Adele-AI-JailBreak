@@ -129,7 +129,7 @@ def raw_price(rate, quantity, markup):
 
 def sell_price(rate, quantity, markup):
     """What the customer pays: the raw price, but never less than the minimum order total."""
-    return max(MIN_USD, raw_price(rate, quantity, markup))
+    return max(MIN_USD, raw_price(rate, quantity, markup)).quantize(Decimal("0.01"))
 
 
 def per_1000(rate, markup):
@@ -146,8 +146,10 @@ def min_quantity(rate, markup, service_min):
 
 
 def money(value):
-    """Decimal as plain text without trailing zeros: 1.1250 -> 1.125, 100.0000 -> 100."""
-    return format(Decimal(value).normalize(), "f")
+    """Decimal as plain text with at least two decimals and no further trailing zeros: 1.1250 -> 1.125, 100 -> 100.00."""
+    text = format(Decimal(value).normalize(), "f")
+    whole, _, fraction = text.partition(".")
+    return f"{whole}.{fraction.ljust(2, '0')}"
 
 
 def add_service(db, service_id, label=None):
@@ -195,7 +197,8 @@ def catalogue(db):
         if info:
             out.append({"id": service_id, "label": label, "category": info["category"], "rate": info["rate"], "min": info["min"], "max": info["max"],
                         "per_1000": None if markup is None else per_1000(info["rate"], markup),
-                        "min_order": info["min"] if markup is None else min_quantity(info["rate"], markup, info["min"])})
+                        "min_order": info["min"] if markup is None else min_quantity(info["rate"], markup, info["min"]),
+                        "markup": markup})
     return out
 
 
@@ -218,6 +221,79 @@ def validate_link(link):
             or any(ord(ch) < 33 for ch in link)):
         raise ValueError("Enter the full link, starting with https://")
     return link
+
+
+# ---- storefront: products are the groups of the labels ("TikTok Followers · Basic" belongs to "TikTok Followers") ------
+
+PLATFORM_ORDER = ["TikTok", "Instagram", "YouTube", "Telegram"]
+DEFAULT_TEXT = {
+    "followers": ("Adds followers to a public profile.",
+                  ["Delivery starts shortly after your payment is confirmed and runs in the background.",
+                   "Larger orders take longer. The order page shows the progress.",
+                   "Followers can drop over time. Plans with refill replace drops during the refill period named in the plan."]),
+    "subscribers": ("Adds subscribers to a public channel.",
+                    ["Delivery starts shortly after your payment is confirmed and runs in the background.",
+                     "Larger orders take longer. The order page shows the progress.",
+                     "Subscribers can drop over time. Plans with refill replace drops during the refill period named in the plan."]),
+    "members": ("Adds members to a public channel or group.",
+                ["Delivery starts shortly after your payment is confirmed and runs in the background.",
+                 "Larger orders take longer. The order page shows the progress.",
+                 "Members can drop over time. Plans with refill replace drops during the refill period named in the plan."]),
+    "likes": ("Adds likes to a public post or video.",
+              ["Use the link of the single post or video, not the profile.",
+               "Delivery starts shortly after your payment is confirmed.",
+               "Likes can drop over time. Plans with refill replace drops during the refill period named in the plan."]),
+    "views": ("Adds views to a public video or post.",
+              ["Use the link of the single video or post, not the profile.",
+               "Delivery starts shortly after your payment is confirmed and is usually quick.",
+               "Platforms count views by their own rules. The number shown on the platform can differ from the number ordered."]),
+    "post views": ("Adds views to public posts of a Telegram channel.",
+                   ["Use the link of the post or of the channel, as the plan says.",
+                    "Delivery starts shortly after your payment is confirmed and is usually quick."]),
+}
+TIER_NOTE = ("Basic is the lowest price. Standard is the balanced choice. Premium is the supplier's higher quality tier, "
+             "usually with a longer refill period. The details of each plan come from the supplier's own description.")
+COMMON_NOTES = ["The profile or post must be public. We never ask for a password.",
+                "An order cannot be changed after it has started, so check the link first.",
+                "No refund after an order has started. If we cannot deliver, contact support with your order number."]
+
+
+def slugify(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def products(db):
+    """Storefront products from the catalogue, in display order: [{slug, name, platform, kind, items}] with items cheapest first."""
+    groups = {}
+    for entry in catalogue(db):
+        name = entry["label"].split(" · ", 1)[0] if " · " in entry["label"] else (entry["category"] or "Other")
+        tier = entry["label"].split(" · ", 1)[1] if " · " in entry["label"] else entry["label"]
+        groups.setdefault(name, []).append(dict(entry, tier=tier))
+    out = []
+    for name, items in groups.items():
+        first = name.split(" ", 1)
+        platform, kind = (first[0], first[1] if len(first) > 1 else "") if first[0] in PLATFORM_ORDER else ("Other", name)
+        out.append({"slug": slugify(name), "name": name, "platform": platform, "kind": kind,
+                    "items": sorted(items, key=lambda e: e["rate"])})
+    rank = {p: i for i, p in enumerate(PLATFORM_ORDER)}
+    return sorted(out, key=lambda p: (rank.get(p["platform"], 99), p["name"]))
+
+
+def description(db, product):
+    """(intro, [bullets]) for a product: the admin's own text if set, else the default for its kind."""
+    row = db.execute("SELECT value FROM settings WHERE key=?", ("boost_desc:" + product["slug"],)).fetchone()
+    intro, bullets = DEFAULT_TEXT.get(product["kind"].lower(), ("", []))
+    if row:
+        return row[0], []
+    return intro, bullets
+
+
+def set_description(db, slug, text):
+    with db:
+        if text.strip() in ("", "-"):
+            db.execute("DELETE FROM settings WHERE key=?", ("boost_desc:" + slug,))
+        else:
+            db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", ("boost_desc:" + slug, text.strip()[:1200]))
 
 
 # ---- orders ------------------------------------------------------------------------------------------------------
@@ -433,3 +509,7 @@ def worker(db_path):
 
 def start_worker(db_path):
     threading.Thread(target=worker, args=(db_path,), daemon=True).start()
+
+
+def product_slug_for_service(db, service_id):
+    return next((p["slug"] for p in products(db) if any(i["id"] == service_id for i in p["items"])), None)
