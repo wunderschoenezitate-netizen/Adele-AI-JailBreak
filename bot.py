@@ -712,7 +712,7 @@ def notify_commissions(db):
 
 BOOST_USAGE = ("/boost: shop status\n/boost services [search]: list provider services\n/boost add <service id> [label]\n"
                "/boost remove <service id>\n/boost markup <percent>: your margin on the provider price\n"
-               "/boost retry <order id> · /boost close <order id>")
+               "/boost describe <product slug> <text> (- clears it; slug like tiktok-followers)\n/boost retry <order id> · /boost close <order id>")
 
 
 def boost_admin(db, args):
@@ -745,6 +745,10 @@ def boost_admin(db, args):
         if command == "markup" and len(rest) == 1:
             boost.set_markup(db, rest[0])
             return f"Markup set to {boost.get_markup(db)}%."
+        if command == "describe" and rest:
+            boost.set_description(db, rest[0], " ".join(rest[1:]))
+            return ("Description cleared, the default text is used." if len(rest) == 1 or " ".join(rest[1:]).strip() == "-"
+                    else f"Description for {rest[0]} saved.")
         if command == "retry" and len(rest) == 1:
             return "Queued again." if boost.retry(db, rest[0]) else "Only orders in SUBMIT_FAILED or CHECK can be retried."
         if command == "close" and len(rest) == 1:
