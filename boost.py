@@ -122,10 +122,32 @@ def set_markup(db, percent):
         db.execute("INSERT OR REPLACE INTO settings VALUES ('boost_markup', ?)", (str(value),))
 
 
+def raw_price(rate, quantity, markup):
+    """Customer price in USD (rounded up to the cent) for `quantity` units at provider `rate` per 1000, no minimum."""
+    return (Decimal(rate) * quantity / 1000 * (1 + Decimal(markup) / 100)).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+
+
 def sell_price(rate, quantity, markup):
-    """Customer price in USD (rounded up to the cent) for `quantity` units at provider `rate` per 1000."""
-    raw = Decimal(rate) * quantity / 1000 * (1 + Decimal(markup) / 100)
-    return max(MIN_USD, raw.quantize(Decimal("0.01"), rounding=ROUND_CEILING))
+    """What the customer pays: the raw price, but never less than the minimum order total."""
+    return max(MIN_USD, raw_price(rate, quantity, markup))
+
+
+def per_1000(rate, markup):
+    """Customer price per 1000 units, shown as it is (not lifted to the minimum order total)."""
+    return (Decimal(rate) * (1 + Decimal(markup) / 100)).quantize(Decimal("0.0001"), rounding=ROUND_CEILING)
+
+
+def min_quantity(rate, markup, service_min):
+    """Smallest quantity that is allowed: the provider's minimum, or more when the minimum order total needs it."""
+    unit = Decimal(rate) * (1 + Decimal(markup) / 100) / 1000
+    if unit <= 0:
+        return service_min
+    return max(service_min, int((MIN_USD / unit).to_integral_value(rounding=ROUND_CEILING)))
+
+
+def money(value):
+    """Decimal as plain text without trailing zeros: 1.1250 -> 1.125, 100.0000 -> 100."""
+    return format(Decimal(value).normalize(), "f")
 
 
 def add_service(db, service_id, label=None):
@@ -172,7 +194,8 @@ def catalogue(db):
         info = live.get(service_id)
         if info:
             out.append({"id": service_id, "label": label, "category": info["category"], "rate": info["rate"], "min": info["min"], "max": info["max"],
-                        "per_1000": None if markup is None else sell_price(info["rate"], 1000, markup)})
+                        "per_1000": None if markup is None else per_1000(info["rate"], markup),
+                        "min_order": info["min"] if markup is None else min_quantity(info["rate"], markup, info["min"])})
     return out
 
 
@@ -212,6 +235,8 @@ def create_order(db, service_id, link, quantity, crypto, invoice=None, now=None)
         raise ValueError("Please choose a service from the list.")
     if not entry["min"] <= quantity <= entry["max"]:
         raise ValueError(f"Quantity for this service must be between {entry['min']} and {entry['max']}.")
+    if quantity < entry["min_order"]:
+        raise ValueError(f"The minimum for this service is {entry['min_order']} (the smallest order total is ${money(MIN_USD)}).")
     cost = Decimal(entry["rate"]) * quantity / 1000
     try:
         funds = provider_balance()
@@ -220,7 +245,7 @@ def create_order(db, service_id, link, quantity, crypto, invoice=None, now=None)
     if funds < cost:
         log.error("Provider balance %s is below the cost %s of a customer order", funds, cost)
         raise ValueError("This service is temporarily unavailable. Please try again later.")
-    usd = sell_price(entry["rate"], quantity, get_markup(db))
+    usd = sell_price(entry["rate"], quantity, get_markup(db)).quantize(Decimal("0.01"))
     if invoice is None:
         import shkeeper_api
         invoice = shkeeper_api.create_invoice

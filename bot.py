@@ -724,7 +724,7 @@ def boost_admin(db, args):
                      "Markup: " + (f"{markup}%" if markup is not None else "not set (the shop stays closed until you set it)")]
             try:
                 lines.append(f"Provider balance: ${boost.provider_balance()}")
-                lines += [f"{s['id']}: {s['label']} · ${s['per_1000']} per 1000 · {s['min']}-{s['max']}" if s["per_1000"] is not None
+                lines += [f"{s['id']}: {s['label']} · ${boost.money(s['per_1000'])} per 1000 · {s['min_order']}-{s['max']}" if s["per_1000"] is not None
                           else f"{s['id']}: {s['label']}" for s in boost.catalogue(db)]
             except boost.ProviderError as exc:
                 lines.append(f"Provider not reachable: {exc}")
