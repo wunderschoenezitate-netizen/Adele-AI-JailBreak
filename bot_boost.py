@@ -55,6 +55,7 @@ def send(chat, text):
 def init_db(db):
     db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS boost_support (message_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS boost_banned (user_id INTEGER PRIMARY KEY, at INTEGER NOT NULL)")
     db.commit()
 
 
@@ -94,9 +95,31 @@ def handle(update, db, send=send, now=None):
         return
     row = db.execute("SELECT value FROM settings WHERE key='admin_id'").fetchone()
     admin = int(row[0]) if row else None
+    if user != admin and db.execute("SELECT 1 FROM boost_banned WHERE user_id=?", (user,)).fetchone():
+        return  # banned: no answer, nothing is forwarded to the admin
     if user == admin:
         reply_to = (message.get("reply_to_message") or {}).get("message_id")
         ticket = db.execute("SELECT user_id FROM boost_support WHERE message_id=?", (reply_to,)).fetchone() if reply_to else None
+        command, _, arg = text.partition(" ")
+        if command in ("/ban", "/unban"):
+            target = arg.strip() or (str(ticket[0]) if ticket else "")
+            if not target.isdigit():
+                send(user, f"Usage: {command} <telegram id>, or send {command} as a reply to a forwarded customer message.")
+            elif int(target) == admin:
+                send(user, "That is you.")
+            elif command == "/ban":
+                with db:
+                    db.execute("INSERT OR REPLACE INTO boost_banned VALUES (?, ?)", (int(target), int(now)))
+                send(user, f"Banned {target}. Their messages are ignored without an answer. /unban {target} undoes it.")
+            else:
+                with db:
+                    removed = db.execute("DELETE FROM boost_banned WHERE user_id=?", (int(target),)).rowcount
+                send(user, f"Unbanned {target}." if removed else f"{target} was not banned.")
+            return
+        if command == "/banned":
+            ids = [str(r[0]) for r in db.execute("SELECT user_id FROM boost_banned ORDER BY at DESC LIMIT 50")]
+            send(user, "Banned: " + ", ".join(ids) if ids else "Nobody is banned.")
+            return
         if ticket:
             send(ticket[0], "Support: " + text)
             send(user, "Reply sent.")

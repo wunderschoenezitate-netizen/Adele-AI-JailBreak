@@ -890,3 +890,48 @@ class FixedPriceTests(BoostCase):
             self.assertIn("below the provider's price", say("/boost price 1 0.5"))
             self.assertIn("removed", say("/boost price 1 -"))
             self.assertIn("not in the list", say("/boost price 99 1"))
+
+
+class BanTests(BoostCase):
+    def setUp(self):
+        super().setUp()
+        import bot_boost
+        self.bb = bot_boost
+        bot_boost.init_db(self.db)
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('admin_id', '999')")
+        self.db.commit()
+        self.out, self.next_id = [], 100
+        def send(chat, text):
+            self.next_id += 1
+            self.out.append((chat, text))
+            return {"message_id": self.next_id}
+        self.send = send
+        bot_boost._recent.clear()
+
+    def say(self, user, text, reply_to=None):
+        message = {"chat": {"type": "private"}, "from": {"id": user}, "text": text}
+        if reply_to:
+            message["reply_to_message"] = {"message_id": reply_to}
+        self.bb.handle({"message": message}, self.db, self.send, now=1000)
+        return self.out[-1] if self.out else None
+
+    def test_a_banned_customer_gets_no_answer_and_reaches_nobody(self):
+        self.say(5, "Quero pagar com a Nubank")
+        forwarded_id = self.next_id - 1
+        self.assertIn("Banned 5", self.say(999, "/ban", reply_to=forwarded_id)[1])     # as a reply to the forwarded message
+        sent_before = len(self.out)
+        self.say(5, "0,28")
+        self.say(5, "/start")
+        self.say(5, "/status BO-0123456789ABCDEF")
+        self.assertEqual(len(self.out), sent_before)                                    # silence: nothing sent, nothing forwarded
+        self.assertIn("Banned: 5", self.say(999, "/banned")[1])
+        self.assertIn("Unbanned 5", self.say(999, "/unban 5")[1])
+        self.assertIn("Social media boosts", self.say(5, "/start")[1])                  # works again
+
+    def test_only_the_admin_can_ban_and_the_admin_cannot_ban_themselves(self):
+        self.say(6, "/ban 7")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM boost_banned").fetchone()[0], 0)
+        self.assertIn("That is you", self.say(999, "/ban 999")[1])
+        self.assertIn("Usage", self.say(999, "/ban abc")[1])
+        self.assertIn("Banned 12345", self.say(999, "/ban 12345")[1])
+        self.assertIn("Nobody is banned", (self.say(999, "/unban 12345"), self.say(999, "/banned"))[1][1])
